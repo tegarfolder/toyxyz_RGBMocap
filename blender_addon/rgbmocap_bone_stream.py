@@ -733,6 +733,7 @@ class RGBMOCAP_PT_BoneStream(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'RGB MoCap'
+    bl_order = 0
 
     def draw(self, context):
         layout = self.layout
@@ -1414,6 +1415,7 @@ class RGBRT_PT_main(Panel):
     bl_region_type = "UI"
     bl_category = "RGB MoCap"
     bl_label = "Retarget"
+    bl_order = 1
 
     def draw(self, context):
         p = context.scene.rgbmocap_retarget
