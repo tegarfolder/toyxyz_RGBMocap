@@ -25,6 +25,7 @@ __pycache__/
 *.tar*
 !/developer-build/unreal-live-link/Source/RGBMoCapLiveLinkEditor.Target.cs
 *.log
+/install_log.txt
 *.partial
 *.part
 .pytest_cache/
@@ -34,6 +35,7 @@ __pycache__/
 /models/
 /models_smplx*/
 /projects/
+/recordings/
 /cache/
 /character_scenes/
 /artifacts/

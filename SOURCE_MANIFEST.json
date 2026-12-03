@@ -106,13 +106,13 @@
     },
     {
       "path": "blender_addon/rgbmocap_bone_stream.py",
-      "bytes": 31924,
-      "sha256": "10d1a013cf4fb63a38bcfe45080a68a7ee449adb07b2569fa11ef0479ccd4ead"
+      "bytes": 81765,
+      "sha256": "72c4aa178aed290b9b811fbf98b6c273b48685bedd43a187ad7909744328993f"
     },
     {
       "path": "blender_addon/rgbmocap_bone_stream.zip",
-      "bytes": 9439,
-      "sha256": "3e51960b75797f08a7e209ff50e8868c2ff0172a16582f3b6a853b59b5f04e72"
+      "bytes": 23035,
+      "sha256": "e8fe92a1a11f3f2612301ac10b3100bd1bec0f15d24b1b6a74249b7c95a6da33"
     },
     {
       "path": "cli_boot.py",

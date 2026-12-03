@@ -773,7 +773,7 @@ def build_workspace(w):
     resize_appearance_controls(w)
 
     file_menu = w.menuBar().addMenu("File")
-    w.open_actions = [file_menu.addAction("Open Video...", w.choose_video), file_menu.addAction("Open Project...", w.choose_project)]
+    w.open_actions = [file_menu.addAction("Open Video...", w.choose_video), file_menu.addAction("Record from Webcam...", w.record_webcam), file_menu.addAction("Open Project...", w.choose_project)]
     w.import_character_action=file_menu.addAction('Import Character...',w.choose_character)
     w.import_character_action.setToolTip('Import a Mixamo FBX, VRM or PMX humanoid. Right-click its People row to retarget a source person.')
     w.save_project_action = file_menu.addAction('Save Project As...', w.save_project_as)
@@ -800,6 +800,7 @@ def build_workspace(w):
 
     menu_help = {
         'Open Video...': 'Choose a video to create motion from.',
+        'Record from Webcam...': 'Record a clip from a webcam, then create motion from it like an opened video.',
         'Open Project...': 'Open saved motion and settings without reconstructing the video.',
         'Open Project Folder': 'Open the current project folder in File Explorer.',
         'Settings...': 'Choose the app theme and UI scale.',

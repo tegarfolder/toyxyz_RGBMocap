@@ -952,6 +952,13 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         if name:
             self.load_video(Path(name))
 
+    def record_webcam(self):
+        from .webcam_recorder import record_video
+        self.stop_playback()
+        path=record_video(self)
+        if path:
+            self.load_video(Path(path))
+
     def load_video(self, path):
         if self.model_choice.currentData()=='mamma':
             return self.load_mamma_videos([path])

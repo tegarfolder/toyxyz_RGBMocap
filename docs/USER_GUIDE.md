@@ -1129,6 +1129,18 @@ Use **Clean** in Object Mode to review and remove inactive stream rigs in the cu
 
 Use **Bake** in Object Mode to save all recorded frames for the active streaming armature as a new Blender Action. If only one armature is streaming, Bake uses it automatically. The action includes root motion and uses the existing Blender scene FPS. Gaps between takes hold the previous pose until the next recorded frame. RGB MoCap can bake up to 36,000 timeline frames. After success, the app unchecks that person and the armature becomes a regular Blender object. Other people remain connected. Save the Blender file to keep the action. Use matching versions of RGB MoCap and the add-on for all controls.
 
+### Retarget baked motion to CC3 or Mixamo
+
+The same add-on has a **Retarget** panel below the stream panel. It copies a baked person onto a Reallusion CC3/CC4 rig, a Mixamo rig or a generated Rigify rig as a new Action.
+
+1. Bake the person, then pick the baked armature as **Source** (the eyedropper uses the active armature).
+2. Pick the character rig as **Target**. **Rig** detects the rig type from the bone names (**CC3 Bone**, **Mixamo Bone** or **Rigify RIG**); choose it explicitly if detection fails. The status line shows how many bones were mapped and the frame range.
+3. Set **Action** (empty uses `<target>_RGBMoCap_<source>`), **Root** (**Full** or **In Place**) and **Frames**, then click **Retarget**. The button beside it rotates the target to face the same way as the source.
+
+**Foot Contact** keeps planted feet on the floor. **Twist Bones (CC3)** spreads limb roll over the CC twist bones. **Spine, Shoulders & Feet** chooses, per body part, between **Match Rest** (keep the target's rest shape and add the source movement, the default) and **Match Direction** (copy the source bone directions). **Last Result** summarizes the latest run. For a Mixamo Control Rig, retarget to the Mixamo armature first, then apply that Action to the control rig with the Mixamo Rig add-on.
+
+For a Rigify rig, pick the generated rig (with `ORG-`, `DEF-` and control bones), not the metarig. The motion is keyed on the FK controls: torso, hips, the FK spine, neck, head, shoulders, the arm and leg FK chains, toes and fingers. Retarget switches the arms and legs to FK (`IK_FK` = 1), so the IK controls do not show this motion. Face controls are not keyed. Baking a Rigify rig is slower than CC3 or Mixamo, about 50 seconds for 200 frames.
+
 ## Stream bones to Unreal Live Link
 
 In **Stream > Target**, choose **Unreal Live Link** and check prepared offline people.
