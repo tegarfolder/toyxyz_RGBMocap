@@ -25,6 +25,7 @@ __pycache__/
 *.tar*
 !/developer-build/unreal-live-link/Source/RGBMoCapLiveLinkEditor.Target.cs
 *.log
+/install_log.txt
 *.partial
 *.part
 .pytest_cache/
