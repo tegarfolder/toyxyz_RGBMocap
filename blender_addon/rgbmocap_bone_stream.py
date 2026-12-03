@@ -1488,9 +1488,9 @@ class RGBRT_Props(PropertyGroup):
                             description="CC3/CC4, Mixamo or Rigify armature to receive the motion")
     target_type: EnumProperty(name="Rig Type", default="AUTO", items=(
         ("AUTO", "Auto", "Detect from bone names"),
-        ("CC3", "CC3", "Reallusion Character Creator 3/4 rig (CC_Base_ bones)"),
-        ("MIXAMO", "Mixamo", "Mixamo rig (mixamorig: bones)"),
-        ("RIGIFY", "Rigify", "Generated Rigify rig: keys the FK controls (torso, spine, limbs, fingers)")))
+        ("CC3", "CC3 Bone", "Reallusion Character Creator 3/4 rig (CC_Base_ bones)"),
+        ("MIXAMO", "Mixamo Bone", "Mixamo rig (mixamorig: bones)"),
+        ("RIGIFY", "Rigify RIG", "Generated Rigify rig: keys the FK controls (torso, spine, limbs, fingers)")))
     action_name: StringProperty(name="Action", default="",
                                 description="Name of the new action. Empty: <target>_RGBMoCap_<source>")
     root_motion: EnumProperty(name="Root Motion", default="FULL", items=(
@@ -1662,7 +1662,7 @@ class RGBRT_PT_main(Panel):
         tgt_ok, tgt_msg, prof = False, "Pick the CC3, Mixamo or Rigify armature", None
         if p.target:
             if _resolved_kind(p) is None:
-                tgt_msg = "Rig not recognised: choose CC3, Mixamo or Rigify"
+                tgt_msg = "Rig not recognised: choose CC3 Bone, Mixamo Bone or Rigify RIG"
             else:
                 try:
                     prof = get_profile(p.target, p.target_type)
@@ -1691,7 +1691,7 @@ class RGBRT_PT_main(Panel):
             col.label(text=tgt_msg, icon="ERROR" if p.target else "INFO")
         else:
             rng = src_msg.rsplit("(", 1)[-1].rstrip(")").strip()
-            kind = {"CC3": "CC3", "MIXAMO": "Mixamo", "RIGIFY": "Rigify"}[prof["kind"]]
+            kind = {"CC3": "CC3 Bone", "MIXAMO": "Mixamo Bone", "RIGIFY": "Rigify RIG"}[prof["kind"]]
             sub = col.row()
             sub.enabled = False
             sub.label(text=f"{kind} · {tgt_msg} · frames {rng}")
