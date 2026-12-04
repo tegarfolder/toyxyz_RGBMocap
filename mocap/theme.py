@@ -55,6 +55,7 @@ QMenuBar::item:selected,QMenu::item:selected { background:#477bb7; }
 QMenu { background:#303030; border:1px solid #171717; padding:4px; }
 QMenu::item { padding:5px 22px; }
 QSplitter::handle { background:#202020; }
+QSplitter::handle:hover,QSplitter::handle:pressed { background:#477bb7; }
 QScrollArea { background:#303030; border:0; }
 QWidget#modelSidebar,QStackedWidget#modelPages,QWidget[motion_tool],
 QWidget#modelSettingsViewport,QFrame#modelActions { background:#303030; }

@@ -83,7 +83,7 @@ def fit_model_sidebar(window):
     required = max(content.minimumWidth(), content.minimumSizeHint().width())
     required += margins.left() + margins.right() + scroll_bar + 2 * scroll.frameWidth()
     minimum = max(ui_px(235), required)
-    sidebar.setMaximumWidth(max(ui_px(330), minimum))
+    sidebar.setMaximumWidth(max(ui_px(720), minimum))
     sidebar.setMinimumWidth(minimum)
 
 
@@ -811,6 +811,11 @@ def build_workspace(w):
     main.setStretchFactor(0, 1)
     main.setStretchFactor(1, 0)
     root.addWidget(main, 1)
+    from .responsive_layout import make_resizable
+    make_resizable(w, {'main': main, 'workspace': workspace_split, 'editors': editors},
+                   [video_header.parentWidget(), motion_header.parentWidget(), w.viewport_footer,
+                    timeline_header.parentWidget(), actions],
+                   [w.video_view, w.motion_view, w.camera_tools.canvas])
     w.progress = QProgressBar()
     w.progress.setFixedHeight(6)
     w.progress.setValue(0)
@@ -877,6 +882,7 @@ def build_workspace(w):
     file_menu.addAction("Open Project Folder", w.open_folder)
     file_menu.addSeparator()
     file_menu.addAction("Settings...", lambda: show_appearance_settings(w))
+    file_menu.addAction("Reset Panel Layout", lambda: w.reset_panel_layout())
     file_menu.addSeparator()
     file_menu.addAction("Exit", w.close)
     help_menu = w.menuBar().addMenu("Help")
@@ -890,6 +896,7 @@ def build_workspace(w):
         'Open Project...': 'Open saved motion and settings without reconstructing the video.',
         'Open Project Folder': 'Open the current project folder in File Explorer.',
         'Settings...': 'Choose the app theme and UI scale.',
+        'Reset Panel Layout': 'Return the Movie Clip, 3D Viewport, Timeline and sidebar to their original sizes.',
         'Exit': 'Close RGB MoCap.',
         'Check System': 'Check hardware and required software. Results appear in the Console.',
         'Controls': 'Show keyboard shortcuts and workspace controls.',
