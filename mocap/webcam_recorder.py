@@ -28,6 +28,9 @@ from .theme import set_appearance_style
 RECORDINGS = HOME / 'recordings'
 CHOICES = 'webcam_recorder'
 COUNTDOWNS = (0, 3, 5, 10)
+RECORDING_STYLE = ('QPushButton { background:#c62828; border-color:#8e1c1c; color:white; font-weight:600; }'
+                   'QPushButton:hover { background:#d84040; }'
+                   'QPushButton:pressed { background:#a32020; }')
 # Preview rotation in degrees (clockwise) -> ffmpeg transpose: 1 = 90 clockwise, 2 = 90 counter-clockwise.
 TRANSPOSE = {90: '1', 270: '2'}
 
@@ -498,8 +501,13 @@ class WebcamRecorderDialog(QDialog):
     def _update_controls(self):
         busy = self.is_busy()
         rotating = self._process is not None
+        recording = self._recorder_busy()
         self.record_button.setText('Turning…' if rotating else 'Cancel' if self._countdown_left > 0
-                                   else 'Stop' if self._recorder_busy() else 'Record')
+                                   else '■  Stop' if recording else 'Record')
+        # Red while the camera is being recorded, so it is obvious at a glance.
+        if recording != self.record_button.property('recording'):
+            self.record_button.setProperty('recording', recording)
+            set_appearance_style(self.record_button, RECORDING_STYLE if recording else '')
         self.record_button.setEnabled(not rotating and (busy or (self._camera is not None and bool(self._formats))))
         for control in (self.camera_choice, self.format_choice, self.landscape_button, self.portrait_button,
                         self.flip_button, self.countdown, self.include_audio):

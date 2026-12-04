@@ -1,15 +1,15 @@
 """RGB MoCap Bone Stream receiver and retargeter for Blender.
 
 Bone Stream: receives the RGB MoCap bone stream and bakes each person into an Action.
-Retarget: retargets a baked "Person N" armature onto a Reallusion CC3/CC4, Mixamo or Rigify rig.
+Retarget: retargets a baked "Person N" armature onto a Reallusion CC3/CC4, Mixamo, Mixamo Rig or Rigify rig.
 Both live in View3D > Sidebar > RGB MoCap.
 """
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 5, 0), 'category': 'Animation',
+    'version': (1, 6, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
-    'description': 'Receive and bake the RGB MoCap bone stream, then retarget it to CC3/CC4, Mixamo or Rigify rigs',
+    'description': 'Receive and bake the RGB MoCap bone stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
 
 from hashlib import sha256
@@ -928,7 +928,42 @@ def rigify_profile(TB):
                 lthigh=O + "thigh.L", rthigh=O + "thigh.R", map=pairs, skipped=skipped,
                 legs=legs, twist=[], clav=_clavicles(pairs, ("LeftShoulder", "RightShoulder")),
                 spine=[O + n for n in ("spine.001", "spine.002", "spine.003", "spine.004")],
-                feet=[n for lg in legs for n in lg[3:5]], vparent=vparent, controls=controls)
+                feet=[n for lg in legs for n in lg[3:5]], vparent=vparent, controls=controls,
+                root_ctrl="torso", fk_switch=[(n, "IK_FK", 1.0) for n in RIGIFY_IK_FK])
+
+
+MIXAMO_RIG_SWITCH = ("Ctrl_Hand_IK_Left", "Ctrl_Hand_IK_Right", "Ctrl_Foot_IK_Left", "Ctrl_Foot_IK_Right")
+
+
+def is_mixamo_rig(TB):
+    return "Ctrl_Master" in TB and "Ctrl_Hips" in TB and mixamo_prefix(TB) is not None
+
+
+def mixamo_rig_profile(TB):
+    """Control rig made by the Mixamo Rig add-on: the mixamorig: bones copy the Ctrl_* bones
+    through constraints, so the motion is solved on the mixamorig: bones (as for a plain
+    Mixamo rig) and then baked onto the FK controls (see bake_controls)."""
+    if not is_mixamo_rig(TB):
+        raise RuntimeError("Target has no 'Ctrl_Master' / 'Ctrl_Hips' controls; it is not a Mixamo Rig control rig.")
+    prof = mixamo_profile(TB)
+    p = prof["prefix"]
+    # FK control <- mixamorig bone whose rest-relative rotation it receives.
+    # Ctrl_Hips also carries the hip translation.
+    controls = [("Ctrl_Hips", "Hips"), ("Ctrl_Spine", "Spine"), ("Ctrl_Spine1", "Spine1"),
+                ("Ctrl_Spine2", "Spine2"), ("Ctrl_Neck", "Neck"), ("Ctrl_Head", "Head")]
+    for s in ("Left", "Right"):
+        controls += [(f"Ctrl_Shoulder_{s}", f"{s}Shoulder"), (f"Ctrl_Arm_FK_{s}", f"{s}Arm"),
+                     (f"Ctrl_ForeArm_FK_{s}", f"{s}ForeArm"), (f"Ctrl_Hand_FK_{s}", f"{s}Hand"),
+                     (f"Ctrl_UpLeg_FK_{s}", f"{s}UpLeg"), (f"Ctrl_Leg_FK_{s}", f"{s}Leg"),
+                     (f"Ctrl_Foot_FK_{s}", f"{s}Foot"), (f"Ctrl_Toe_FK_{s}", f"{s}ToeBase")]
+        for f, _ in FINGERS:
+            controls += [(f"Ctrl_{f}{i}_{s}", f"{s}Hand{f}{i}") for i in (1, 2, 3)]
+    mapped = {t for _, t, _, _ in prof["map"]}
+    controls = [(c, p + o) for c, o in controls if c in TB and p + o in mapped]
+    prof.update(kind="MIXAMO_RIG", label="Mixamo Rig (FK controls)", controls=controls,
+                root_ctrl="Ctrl_Hips",
+                fk_switch=[(n, "ik_fk_switch", 1.0) for n in MIXAMO_RIG_SWITCH])
+    return prof
 
 
 def detect_kind(obj):
@@ -939,6 +974,8 @@ def detect_kind(obj):
         return "CC3"
     if is_rigify(TB):
         return "RIGIFY"
+    if is_mixamo_rig(TB):
+        return "MIXAMO_RIG"
     if mixamo_prefix(TB) is not None:
         return "MIXAMO"
     return None
@@ -950,9 +987,12 @@ def get_profile(obj, kind):
         return cc3_profile(obj.data.bones)
     if kind == "MIXAMO":
         return mixamo_profile(obj.data.bones)
+    if kind == "MIXAMO_RIG":
+        return mixamo_rig_profile(obj.data.bones)
     if kind == "RIGIFY":
         return rigify_profile(obj.data.bones)
-    raise RuntimeError("Could not recognise the target rig. Choose CC3, Mixamo or Rigify explicitly.")
+    raise RuntimeError("Could not recognise the target rig. "
+                       "Choose Bone CC3, Bone Mixamo, RIG Mixamo or RIG CC3 Rigify explicitly.")
 
 
 def source_status(obj):
@@ -1055,19 +1095,22 @@ def _reassign_action(obj, act):
         ad.action_slot = slot
 
 
-def bake_rigify(T, prof, mats, write, cfg, progress=None):
-    """Key the Rigify FK controls so the ORG bones follow the solved rotations in `mats`
-    ([(armature-space 3x3 per ORG bone, hip position)] per frame).
+def bake_controls(T, prof, mats, write, cfg, progress=None):
+    """Key the FK controls of a control rig (Rigify, Mixamo Rig) so the bones they drive follow
+    the solved rotations in `mats` ([(armature-space 3x3 per solved bone, hip position)] per
+    frame).
 
-    Each control gets its ORG bone's rotation from rest, applied in armature space; the rig
-    itself (MCH chains, follow options) is evaluated by Blender, so every control is set after
-    its parents, twice per frame. Rigify's FK spine hangs the pelvis below the torso pivot, so
-    the torso is then moved until ORG-spine sits on the solved hip position."""
+    Each control gets its driven bone's rotation from rest, applied in armature space; the rig
+    itself (MCH chains, constraints, follow options) is evaluated by Blender, so every control
+    is set after its parents, twice per frame. The root control's pivot need not be the
+    pelvis (Rigify hangs it below the torso pivot), so the root control is then moved until
+    the solved hip bone sits on the solved hip position."""
     vl = bpy.context.view_layer
     PB, TB = T.pose.bones, T.data.bones
     ctrl = [(c, o) for c, o in prof["controls"] if o in mats[0][0]]
     names = {c for c, _ in ctrl}
     hip = prof["hip"]
+    root = prof["root_ctrl"]
 
     def depth(n):
         b, d = TB[n], 0
@@ -1080,11 +1123,11 @@ def bake_rigify(T, prof, mats, write, cfg, progress=None):
     levels = [levels[d] for d in sorted(levels)]
 
     fk = []
-    for n in RIGIFY_IK_FK:                      # FK limbs (Rigify: IK_FK 1.0 = FK)
+    for n, prop, value in prof["fk_switch"]:    # switch the limbs to FK
         pb = PB.get(n)
-        if pb is not None and "IK_FK" in pb.keys():
-            pb["IK_FK"] = 1.0
-            fk.append(n)
+        if pb is not None and prop in pb.keys():
+            pb[prop] = value
+            fk.append(f"{prop} = {value:g}")
     kept = {} if cfg["reset_other"] else {pb.name: pb.matrix_basis.copy() for pb in PB if pb.name not in names}
     for pb in PB:
         pb.matrix_basis = Matrix.Identity(4)
@@ -1099,7 +1142,7 @@ def bake_rigify(T, prof, mats, write, cfg, progress=None):
         vl.update()
         crest = {c: PB[c].matrix.to_3x3().normalized() for c in names}
         orest_inv = {o: TB[o].matrix_local.to_3x3().normalized().inverted() for _, o in ctrl}
-        torso, org = PB["torso"], PB[hip]
+        torso, org = PB[root], PB[hip]
         t_rest, h_rest = torso.matrix.translation.copy(), TB[hip].head_local.copy()
         tol = 1e-6 * max(TB[hip].head_local.length, 1.0)
         for n, mb in kept.items():
@@ -1107,13 +1150,13 @@ def bake_rigify(T, prof, mats, write, cfg, progress=None):
         prev = {}
         for i, (W, hip_pos) in enumerate(mats):
             D = {o: W[o] @ orest_inv[o] for o in orest_inv}
-            Rt = (D[hip] @ crest["torso"]).to_quaternion()
+            Rt = (D[hip] @ crest[root]).to_quaternion()
             t_loc = t_rest + (hip_pos - h_rest)
             for _ in range(2):
                 for grp in levels:
                     for c, o in grp:
                         pb = PB[c]
-                        loc = t_loc if c == "torso" else pb.matrix.translation.copy()
+                        loc = t_loc if c == root else pb.matrix.translation.copy()
                         pb.matrix = Matrix.LocRotScale(loc, (D[o] @ crest[c]).to_quaternion(), None)
                     vl.update()
             for _ in range(4):
@@ -1149,10 +1192,10 @@ def bake_rigify(T, prof, mats, write, cfg, progress=None):
         for j in range(len(vals[c][0])):
             write(f'pose.bones["{c}"].{path}', j, [v[j] for v in vals[c]], c)
     for j in range(3):
-        write('pose.bones["torso"].location', j, [v[j] for v in tloc], "torso")
+        write(f'pose.bones["{root}"].location', j, [v[j] for v in tloc], root)
     out = {"controls keyed": len(names)}
     if fk:
-        out["limbs"] = "FK (IK_FK = 1)"
+        out["limbs"] = f"FK ({fk[0]})"
     return out
 
 
@@ -1217,7 +1260,7 @@ def retarget(S, T, prof, cfg, progress=None):
     # fitted source rest is often asymmetric).
     mode = cfg.get("shoulder_mode", "AUTO")
     if mode == "AUTO":
-        mode = "REST" if prof["kind"] in ("MIXAMO", "RIGIFY") else "DIRECTION"
+        mode = "REST" if prof["kind"] in ("MIXAMO", "MIXAMO_RIG", "RIGIFY") else "DIRECTION"
     lift_extra = cfg.get("shoulder_lift", 0.0)
 
     def elev(v, up):
@@ -1234,7 +1277,7 @@ def retarget(S, T, prof, cfg, progress=None):
                 for _, t, _, tc in clav}
     tgt_rest3_inv = {t: TB[t].matrix_local.to_3x3().inverted() for t in clav_lift}
 
-    rigify = prof["kind"] == "RIGIFY"
+    rigify = bool(prof.get("controls"))         # control rig: bake onto its FK controls
     if vparent is not None:
         def depth(n):
             d = 0
@@ -1432,16 +1475,21 @@ def retarget(S, T, prof, cfg, progress=None):
         fc.update()
 
     if rigify:
-        # armature-space rotation of every solved ORG bone (foot fix included) + hip position
+        # armature-space rotation of every solved bone (foot fix included) + hip position.
+        # Unmapped bones in between are at rest here, so each mapped bone hangs from its
+        # nearest mapped ancestor by their rest offset.
+        solved = [n for n in order if n in t2s]
+        rest3 = {n: TB[n].matrix_local.to_3x3() for n in solved}
+        mp = {n: mapped_parent(n) for n in solved}
         mats = []
         for fd in F:
             W = {}
-            for n in order:
-                p = parent_of(n)
-                base = (W[p] @ rest_rel[n].to_3x3()) if p else rest_rel[n].to_3x3()
+            for n in solved:
+                p = mp[n]
+                base = (W[p] @ rest3[p].inverted() @ rest3[n]) if p else rest3[n]
                 W[n] = base @ fd["L"][n].to_matrix()
             mats.append((W, rest_rel[hip_t] @ fd["hip"]))
-        stats.update(bake_rigify(T, prof, mats, write, cfg,
+        stats.update(bake_controls(T, prof, mats, write, cfg,
                                  progress=(lambda x: progress(0.3 + 0.7 * x)) if progress else None))
         _reassign_action(T, act)
         if cfg["set_scene_range"]:
@@ -1494,12 +1542,13 @@ class RGBRT_Props(PropertyGroup):
     source: PointerProperty(name="Source", type=bpy.types.Object, poll=_is_armature,
                             description="Armature baked by the RGB MoCap Bone Stream add-on")
     target: PointerProperty(name="Target", type=bpy.types.Object, poll=_is_target,
-                            description="CC3/CC4, Mixamo or Rigify armature to receive the motion")
+                            description="CC3/CC4, Mixamo, Mixamo Rig or Rigify armature to receive the motion")
     target_type: EnumProperty(name="Rig Type", default="AUTO", items=(
         ("AUTO", "Auto", "Detect from bone names"),
-        ("CC3", "CC3 Bone", "Reallusion Character Creator 3/4 rig (CC_Base_ bones)"),
-        ("MIXAMO", "Mixamo Bone", "Mixamo rig (mixamorig: bones)"),
-        ("RIGIFY", "Rigify RIG", "Generated Rigify rig: keys the FK controls (torso, spine, limbs, fingers)")))
+        ("CC3", "Bone CC3", "Reallusion Character Creator 3/4 rig (CC_Base_ bones)"),
+        ("MIXAMO", "Bone Mixamo", "Mixamo rig (mixamorig: bones)"),
+        ("MIXAMO_RIG", "RIG Mixamo", "Control rig made by the Mixamo Rig add-on: keys the FK controls (Ctrl_*)"),
+        ("RIGIFY", "RIG CC3 Rigify", "Generated Rigify rig: keys the FK controls (torso, spine, limbs, fingers)")))
     action_name: StringProperty(name="Action", default="",
                                 description="Name of the new action. Empty: <target>_RGBMoCap_<source>")
     root_motion: EnumProperty(name="Root Motion", default="FULL", items=(
@@ -1529,7 +1578,7 @@ class RGBRT_Props(PropertyGroup):
     lower_2: FloatProperty(name="Lower Twist02", default=0.75, min=-1.5, max=1.5,
                            description="Forearm / calf: share of hand / foot roll on Twist02 (middle)")
     shoulder_mode: EnumProperty(name="Shoulders", default="AUTO", items=(
-        ("AUTO", "Auto", "Mixamo, Rigify: Match Rest. CC3: Match Direction"),
+        ("AUTO", "Auto", "Mixamo, Mixamo Rig, Rigify: Match Rest. CC3: Match Direction"),
         ("REST", "Match Rest", "Keep the target's rest shoulder height and add only the source "
                                "collar's movement (fixes shrugging on Mixamo rigs)"),
         ("DIRECTION", "Match Direction", "Copy the source collar's direction as is")))
@@ -1668,10 +1717,10 @@ class RGBRT_PT_main(Panel):
 
         # --- status of source and target (one line, shown under the fields)
         src_ok, src_msg = source_status(p.source)
-        tgt_ok, tgt_msg, prof = False, "Pick the CC3, Mixamo or Rigify armature", None
+        tgt_ok, tgt_msg, prof = False, "Pick the CC3, Mixamo, Mixamo Rig or Rigify armature", None
         if p.target:
             if _resolved_kind(p) is None:
-                tgt_msg = "Rig not recognised: choose CC3 Bone, Mixamo Bone or Rigify RIG"
+                tgt_msg = "Rig not recognised: choose Bone CC3, Bone Mixamo, RIG Mixamo or RIG CC3 Rigify"
             else:
                 try:
                     prof = get_profile(p.target, p.target_type)
@@ -1700,7 +1749,8 @@ class RGBRT_PT_main(Panel):
             col.label(text=tgt_msg, icon="ERROR" if p.target else "INFO")
         else:
             rng = src_msg.rsplit("(", 1)[-1].rstrip(")").strip()
-            kind = {"CC3": "CC3 Bone", "MIXAMO": "Mixamo Bone", "RIGIFY": "Rigify RIG"}[prof["kind"]]
+            kind = {"CC3": "Bone CC3", "MIXAMO": "Bone Mixamo", "MIXAMO_RIG": "RIG Mixamo",
+                    "RIGIFY": "RIG CC3 Rigify"}[prof["kind"]]
             sub = col.row()
             sub.enabled = False
             sub.label(text=f"{kind} · {tgt_msg} · frames {rng}")
