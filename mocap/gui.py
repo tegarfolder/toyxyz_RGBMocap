@@ -983,6 +983,13 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         if path:
             self.load_video(Path(path))
 
+    def open_recording_takes(self):
+        from .recording_takes import choose_take
+        self.stop_playback()
+        path=choose_take(self, in_use=getattr(self, 'video_path', None))
+        if path:
+            self.load_video(Path(path))
+
     def load_video(self, path):
         if self.model_choice.currentData()=='mamma':
             return self.load_mamma_videos([path])

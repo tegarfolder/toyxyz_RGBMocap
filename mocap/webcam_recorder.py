@@ -21,16 +21,17 @@ from PySide6.QtMultimedia import (QAudioInput, QCamera, QMediaCaptureSession, QM
     QMediaFormat, QMediaRecorder, QVideoFrameFormat)
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
-    QGraphicsRectItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QGraphicsRectItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
     QStackedLayout, QVBoxLayout, QWidget)
 
-from .local_choices import remember, restore
+from .local_choices import remember, restore, saved
 from .framing_worker import HEADER as FRAME_HEADER
-from .paths import HOME, ROOT
+from .paths import ROOT
+from .recording_takes import MARKS, RECORDINGS, next_take_path, safe_name, set_mark
 from .theme import set_appearance_style
 
-RECORDINGS = HOME / 'recordings'
 CHOICES = 'webcam_recorder'
+TAKE_NAME = 'webcam_take_name'
 COUNTDOWNS = (0, 3, 5, 10)
 RECORDING_STYLE = ('QPushButton { background:#c62828; border-color:#8e1c1c; color:white; font-weight:600; }'
                    'QPushButton:hover { background:#d84040; }'
@@ -301,6 +302,19 @@ class WebcamRecorderDialog(QDialog):
 
         form = QFormLayout()
         form.setVerticalSpacing(10)
+        take = QWidget()
+        take_row = QHBoxLayout(take)
+        take_row.setContentsMargins(0, 0, 0, 0)
+        self.take_name = QLineEdit()
+        self.take_name.setPlaceholderText('e.g. walk_casual  (empty: date and time)')
+        self.take_name.setMaxLength(80)
+        self.take_name.setToolTip('Takes are numbered automatically: walk_casual_01, walk_casual_02, and so on.')
+        self.take_name.textChanged.connect(self._show_next_take)
+        self.next_take = QLabel()
+        self.next_take.setObjectName('muted')
+        take_row.addWidget(self.take_name, 1)
+        take_row.addWidget(self.next_take)
+        form.addRow('Take name', take)
         self.camera_choice = QComboBox()
         self.camera_choice.setToolTip('The webcam to record from.')
         form.addRow('Camera', self.camera_choice)
@@ -364,13 +378,29 @@ class WebcamRecorderDialog(QDialog):
         self.use_button.setToolTip('Open the last recording in the workspace, like File > Open Video.')
         self.use_button.setEnabled(False)
         self.use_button.clicked.connect(self.accept)
+        # Quick verdict on the take just recorded; the Takes window shows and changes it later.
+        self.mark_buttons = {}
+        for mark, tip in (('good', 'Mark the last recording as a good take.'),
+                          ('bad', 'Mark the last recording as a bad take, to delete it later in Takes.')):
+            button = QPushButton(MARKS[mark][0])
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setToolTip(tip)
+            button.toggled.connect(lambda checked, value=mark: self._mark_last(value, checked))
+            self.mark_buttons[mark] = button
+        self.takes_button = QPushButton('Takes...')
+        self.takes_button.setToolTip('Browse the recorded takes: thumbnails, Good / Bad marks, rename and delete.')
+        self.takes_button.clicked.connect(self.open_takes)
         self.folder_button = QPushButton('Open Recordings Folder')
         self.folder_button.clicked.connect(self.open_folder)
         close_button = QPushButton('Close')
         close_button.clicked.connect(self.reject)
         buttons.addWidget(self.record_button)
         buttons.addWidget(self.use_button)
+        buttons.addWidget(self.mark_buttons['good'])
+        buttons.addWidget(self.mark_buttons['bad'])
         buttons.addStretch(1)
+        buttons.addWidget(self.takes_button)
         buttons.addWidget(self.folder_button)
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
@@ -390,6 +420,10 @@ class WebcamRecorderDialog(QDialog):
 
         self.refresh_cameras()
         self._kept = restore(self._remembered(), CHOICES)
+        remembered_name = saved(TAKE_NAME)
+        if isinstance(remembered_name, str):
+            self.take_name.setText(safe_name(remembered_name))
+        self._show_next_take()
         self._orientation_changed()
 
     # Choices -------------------------------------------------------------
@@ -618,7 +652,7 @@ class WebcamRecorderDialog(QDialog):
             self._set_status(f'Cannot create {RECORDINGS}: {error}', error=True)
             self._update_controls()
             return
-        target = RECORDINGS / time.strftime('webcam_%Y%m%d_%H%M%S.mp4')
+        target = next_take_path(RECORDINGS, self.take_name.text())
         rotation = self.rotation()
         # Portrait records the camera's own landscape frames first and is turned upright after Stop.
         source = target.with_name(target.stem + '_landscape.mp4') if rotation else target
@@ -734,8 +768,50 @@ class WebcamRecorderDialog(QDialog):
 
     def _saved(self, path):
         self.recording = path
+        self._show_last_mark()
+        self._show_next_take()
         self._set_status(f'Saved {path.name} ({self._clock(self._recorded_ms)}). '
-                         'Click Use Recording to open it, or Record to try again.')
+                         'Mark it Good or Bad, click Use Recording to open it, or Record the next take.')
+
+    # Takes ---------------------------------------------------------------
+    def _show_next_take(self, *_):
+        name = safe_name(self.take_name.text())
+        self.next_take.setText(f'→ {next_take_path(RECORDINGS, name).name}' if name else '')
+
+    def _show_last_mark(self):
+        from .recording_takes import TakeIndex
+        mark = TakeIndex(RECORDINGS).mark(self.recording) if self.recording is not None else ''
+        for value, button in self.mark_buttons.items():
+            button.blockSignals(True)
+            button.setChecked(value == mark)
+            button.blockSignals(False)
+
+    def _mark_last(self, mark, checked):
+        if self.recording is None:
+            return
+        try:
+            set_mark(RECORDINGS, self.recording, mark if checked else '')
+        except OSError as error:
+            self._set_status(f'Could not save the mark: {error}', error=True)
+        else:
+            self._set_status(f'{self.recording.name} marked {MARKS[mark][0]}.' if checked
+                             else f'Cleared the mark on {self.recording.name}.')
+        self._show_last_mark()
+
+    def open_takes(self):
+        from .recording_takes import choose_take
+        if self.is_busy():
+            return
+        workspace = getattr(self.parent(), 'video_path', None)
+        chosen = choose_take(self, RECORDINGS, current=self.recording, in_use=workspace)
+        if self.recording is not None and not Path(self.recording).is_file():
+            self.recording = None  # renamed or deleted in the Takes window
+        self._show_last_mark()
+        self._show_next_take()
+        self._update_controls()
+        if chosen is not None:
+            self.recording = Path(chosen)
+            self.accept()
 
     def _set_status(self, text, error=False):
         self.status.setText(text)
@@ -753,14 +829,20 @@ class WebcamRecorderDialog(QDialog):
             set_appearance_style(self.record_button, RECORDING_STYLE if recording else '')
         self.record_button.setEnabled(not rotating and (busy or (self._camera is not None and bool(self._formats))))
         for control in (self.camera_choice, self.format_choice, self.landscape_button, self.portrait_button,
-                        self.flip_button, self.countdown, self.include_audio):
+                        self.flip_button, self.countdown, self.include_audio, self.take_name, self.takes_button):
             control.setEnabled(not busy)
         self.use_button.setEnabled(not busy and self.recording is not None)
+        for button in self.mark_buttons.values():
+            button.setEnabled(not busy and self.recording is not None)
 
     def open_folder(self):
-        from PySide6.QtGui import QDesktopServices
-        RECORDINGS.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(RECORDINGS)))
+        from .explorer_window import show_folder
+        try:
+            RECORDINGS.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self._set_status(f'Cannot create {RECORDINGS}: {error}', error=True)
+            return
+        show_folder(RECORDINGS, self, select=self.recording)
 
     def done(self, result):
         if self._countdown_left > 0:
@@ -774,7 +856,9 @@ class WebcamRecorderDialog(QDialog):
             self._set_status('Finishing the recording…')
             return
         try:
+            from .resource_safety import update
             remember(self._remembered(), CHOICES, self._kept)
+            update({TAKE_NAME: safe_name(self.take_name.text())})
         except (OSError, ValueError):
             pass
         if self._checker is not None:

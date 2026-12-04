@@ -1253,7 +1253,7 @@ The same add-on has a **Retarget** panel below the stream panel. It copies a bak
 
 1. Bake the person, then pick the baked armature as **Source** (the eyedropper uses the active armature).
 2. Pick the character rig as **Target**. **Rig** detects the rig type from the bone names (**Bone CC3**, **Bone Mixamo**, **RIG Mixamo** or **RIG CC3 Rigify**); choose it explicitly if detection fails. The status line shows how many bones were mapped and the frame range.
-3. Set **Action** (empty uses `<target>_RGBMoCap_<source>`), **Root** (**Full** or **In Place**) and **Frames**, then click **Retarget**. The button beside it rotates the target to face the same way as the source.
+3. Set **Action** (empty uses `<target>_RGBMoCap_<source>`), **Root** (**Full** or **In Place**), **Facing** and **Frames**, then click **Retarget**. **Facing** sets which way the baked character faces. **Source** keeps the heading the person had in the video, so a person filmed from the side or from behind is baked turned the same way relative to the rig. **Rig (Start)** turns the whole motion, travel included, so the hips face the rig's forward direction at the first frame. **Rig (Average)** uses the average heading over the frame range instead, which suits takes where the person turns. The button beside **Retarget** rotates the target object to face the same way as the source and leaves the motion unchanged.
 
 **Foot Contact** keeps planted feet on the floor. **Twist Bones (CC3)** spreads limb roll over the CC twist bones. **Spine, Shoulders & Feet** chooses, per body part, between **Match Rest** (keep the target's rest shape and add the source movement, the default) and **Match Direction** (copy the source bone directions). **Last Result** summarizes the latest run.
 

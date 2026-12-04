@@ -7,7 +7,7 @@ Both live in View3D > Sidebar > RGB MoCap.
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 6, 0), 'category': 'Animation',
+    'version': (1, 7, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
     'description': 'Receive and bake the RGB MoCap bone stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
@@ -1328,11 +1328,36 @@ def retarget(S, T, prof, cfg, progress=None):
     foot_src = [n for s, *_ in legs for n in (f"{s}Foot", f"{s}ToeBase")]
     frame_before = sc.frame_current
 
+    # Facing: the video's camera decides which way the person faces, so the hips can face
+    # far from the rig's forward. "Rig" turns the whole source motion (poses and travel)
+    # around the vertical through the start hip position so the hips face the rest forward,
+    # which C maps onto the target's forward.
+    turn = Matrix.Identity(4)
+    facing = cfg.get("facing", "SOURCE")
+    if facing != "SOURCE":
+        fwd0 = body_frame(S, SB, "LeftUpLeg", "RightUpLeg")[0].col[1]
+        hip_inv = SB["Hips"].matrix_local.to_3x3().inverted()
+        cx = cy = 0.0
+        pivot = None
+        for f in (frames[:1] if facing == "START" else frames):
+            sc.frame_set(f)
+            hm = S.pose.bones["Hips"].matrix
+            if pivot is None:
+                pivot = hm.translation.copy()
+            fw = hm.to_3x3() @ hip_inv @ fwd0
+            fw -= up_s * fw.dot(up_s)
+            if fw.length > 1e-6:
+                a = math.atan2(fwd0.cross(fw).dot(up_s), fwd0.dot(fw))
+                cx, cy = cx + math.cos(a), cy + math.sin(a)
+        yaw = math.atan2(cy, cx) if (cx or cy) else 0.0
+        turn = (Matrix.Translation(pivot) @ Matrix.Rotation(-yaw, 4, up_s)
+                @ Matrix.Translation(-pivot))
+
     # ---------------- pass 1: FK retarget
     F = []
     for i, f in enumerate(frames):
         sc.frame_set(f)
-        spose = {s: S.pose.bones[s].matrix.copy() for s, _, _, _ in M}
+        spose = {s: turn @ S.pose.bones[s].matrix for s, _, _, _ in M}
         Mw, L = {}, {}
         hip_loc = Vector()
         for n in order:
@@ -1367,6 +1392,8 @@ def retarget(S, T, prof, cfg, progress=None):
             progress((0.3 if rigify else 0.8) * (i + 1) / len(frames))
 
     stats = dict(rig=prof["label"], frames=f"{f0}-{f1}", bones=len(M), root_scale=round(k, 4))
+    if facing != "SOURCE":
+        stats["facing"] = f"turned {math.degrees(-yaw):+.1f} deg to the rig"
     if clav_lift:
         offs = ", ".join(f"{math.degrees(v):+.1f}" for v in clav_lift.values())
         stats["shoulders"] = f"{'match rest' if mode == 'REST' else 'match direction'} ({offs} deg)"
@@ -1554,6 +1581,12 @@ class RGBRT_Props(PropertyGroup):
     root_motion: EnumProperty(name="Root Motion", default="FULL", items=(
         ("FULL", "Full", "Keep travel and height of the hips"),
         ("IN_PLACE", "In Place", "Keep hip height only; remove horizontal travel")))
+    facing: EnumProperty(name="Facing", default="SOURCE", items=(
+        ("SOURCE", "Source", "Keep the heading the person had in the video (relative to the rig)"),
+        ("START", "Rig (Start)", "Turn the whole motion around the vertical so the hips face the "
+                                 "rig's forward direction at the first frame"),
+        ("AVERAGE", "Rig (Average)", "Turn the whole motion so the hips face the rig's forward "
+                                     "direction on average over the frame range")))
     use_source_range: BoolProperty(name="Use Source Frame Range", default=True)
     frame_start: IntProperty(name="Start", default=1)
     frame_end: IntProperty(name="End", default=250)
@@ -1676,7 +1709,7 @@ class RGBRT_OT_retarget(Operator):
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         cfg = {k: getattr(p, k) for k in (
-            "action_name", "root_motion", "use_source_range", "frame_start", "frame_end",
+            "action_name", "root_motion", "facing", "use_source_range", "frame_start", "frame_end",
             "foot_fix", "plant_on", "plant_off", "smooth", "twist", "upper_1", "upper_2",
             "lower_1", "lower_2", "spine_mode", "foot_mode", "shoulder_mode", "shoulder_lift", "reset_other",
             "set_scene_range")}
@@ -1761,6 +1794,8 @@ class RGBRT_PT_main(Panel):
         row.prop(p, "action_name", text="", placeholder="auto")
         row = line("Root")
         row.prop(p, "root_motion", text="")
+        row = line("Facing")
+        row.prop(p, "facing", text="")
         row = line("Frames")
         row.prop(p, "use_source_range", text="Source Range" if p.use_source_range else "",
                  icon="TIME", toggle=True)

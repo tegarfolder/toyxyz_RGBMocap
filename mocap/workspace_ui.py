@@ -845,7 +845,7 @@ def build_workspace(w):
     resize_appearance_controls(w)
 
     file_menu = w.menuBar().addMenu("File")
-    w.open_actions = [file_menu.addAction("Open Video...", w.choose_video), file_menu.addAction("Record from Webcam...", w.record_webcam), file_menu.addAction("Open Project...", w.choose_project)]
+    w.open_actions = [file_menu.addAction("Open Video...", w.choose_video), file_menu.addAction("Record from Webcam...", w.record_webcam), file_menu.addAction("Recording Takes...", w.open_recording_takes), file_menu.addAction("Open Project...", w.choose_project)]
     w.recent_projects_menu = file_menu.addMenu("Open Recent Projects")
     w.open_actions.append(w.recent_projects_menu.menuAction())
     w.recent_projects_menu.setToolTipsVisible(True)
@@ -893,6 +893,7 @@ def build_workspace(w):
     menu_help = {
         'Open Video...': 'Choose a video to create motion from.',
         'Record from Webcam...': 'Record a clip from a webcam, then create motion from it like an opened video.',
+        'Recording Takes...': 'Browse webcam takes with thumbnails, mark them Good or Bad, rename them and delete failed ones.',
         'Open Project...': 'Open saved motion and settings without reconstructing the video.',
         'Open Project Folder': 'Open the current project folder in File Explorer.',
         'Settings...': 'Choose the app theme and UI scale.',
