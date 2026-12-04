@@ -9,20 +9,24 @@ so the saved MP4 really is portrait (for example 1080 x 1920).
 """
 from __future__ import annotations
 
+import json
 import time
+from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QPainter
+import numpy as np
+from PySide6.QtCore import QObject, QProcess, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtMultimedia import (QAudioInput, QCamera, QMediaCaptureSession, QMediaDevices,
     QMediaFormat, QMediaRecorder, QVideoFrameFormat)
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
-    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QMessageBox, QPushButton, QStackedLayout,
-    QVBoxLayout, QWidget)
+    QGraphicsRectItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QStackedLayout, QVBoxLayout, QWidget)
 
 from .local_choices import remember, restore
-from .paths import HOME
+from .framing_worker import HEADER as FRAME_HEADER
+from .paths import HOME, ROOT
 from .theme import set_appearance_style
 
 RECORDINGS = HOME / 'recordings'
@@ -33,6 +37,131 @@ RECORDING_STYLE = ('QPushButton { background:#c62828; border-color:#8e1c1c; colo
                    'QPushButton:pressed { background:#a32020; }')
 # Preview rotation in degrees (clockwise) -> ffmpeg transpose: 1 = 90 clockwise, 2 = 90 counter-clockwise.
 TRANSPOSE = {90: '1', 270: '2'}
+
+# Framing check: a person box this close to an image edge (fraction of the image) is treated as cut off,
+# a body shorter than MIN_BODY of the image height as too far away, and mean luma below DARK as too dark.
+EDGE = .01
+MIN_BODY = .30
+DARK = 45.
+FRAMING_STYLES = {
+    'ok': 'background:#2e7d32; color:white; border-radius:3px; padding:4px 8px; font-weight:600;',
+    'problem': 'background:#b86e00; color:white; border-radius:3px; padding:4px 8px; font-weight:600;',
+    'info': 'color:#a0a0a0; padding:4px 0px;',
+}
+FRAMING_BOX = {True: '#43c463', False: '#ffb020'}
+
+
+def assess_framing(boxes, width, height, brightness):
+    """Judge whether the main (largest) person is fully inside the upright picture.
+
+    boxes are person boxes (x0, y0, x1, y1, ...) in pixels. Returns (ok, message, box), where box is
+    the main person's box as fractions of the image, or None when nobody was found.
+    """
+    problems = []
+    box = None
+    if boxes:
+        x0, y0, x1, y1 = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))[:4]
+        box = (x0 / width, y0 / height, x1 / width, y1 / height)
+        head, feet = box[1] <= EDGE, box[3] >= 1 - EDGE
+        if head and feet:
+            problems.append('Too close: head and feet are cut off. Step back.')
+        elif feet:
+            problems.append('Feet are cut off. Step back or tilt the camera down.')
+        elif head:
+            problems.append('Head is cut off. Step back or tilt the camera up.')
+        elif box[3] - box[1] < MIN_BODY:
+            problems.append('Too far: move closer so your body fills more of the frame.')
+        if box[0] <= EDGE:
+            problems.append('Body touches the left edge. Move toward the center.')
+        elif box[2] >= 1 - EDGE:
+            problems.append('Body touches the right edge. Move toward the center.')
+    else:
+        problems.append('No person found. Step into the frame.')
+    if brightness < DARK:
+        problems.append('Too dark. Add more light.')
+    if problems:
+        return False, ' '.join(problems), box
+    return True, 'Full body in frame ✓', box
+
+
+class FramingChecker(QObject):
+    """Client of the framing worker process (mocap/framing_worker.py); one frame in flight at a time.
+
+    The detector runs outside the GUI process, like the app's other AI workers, so torch and CUDA
+    memory are only used while the recorder is open.
+    """
+    checked = Signal(object)
+    failed = Signal(str)
+    loaded = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.device = None
+        self._waiting = False
+        self._closed = False
+        self._buffer = b''
+        self._process = QProcess(self)
+        self._process.readyReadStandardOutput.connect(self._read)
+        self._process.finished.connect(self._finished)
+        self._process.errorOccurred.connect(self._process_error)
+
+    def start(self):
+        python = ROOT / 'runtime' / 'python.exe'
+        if not python.is_file():
+            self._fail('the app runtime is missing. Run install.cmd')
+            return
+        self._process.setWorkingDirectory(str(ROOT))
+        self._process.start(str(python), ['-I', '-X', 'utf8', '-u', '-B', str(ROOT / 'framing_worker_boot.py')])
+
+    def idle(self):
+        return self.device is not None and not self._waiting and not self._closed
+
+    def submit(self, image, token):
+        """Send an upright RGB image to the worker."""
+        height, width, _ = image.shape
+        self._waiting = True
+        self._process.write(FRAME_HEADER.pack(width, height, token) + image.tobytes())
+
+    def stop(self):
+        self._closed = True
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.closeWriteChannel()  # the worker exits at end of input
+            if not self._process.waitForFinished(3000):
+                self._process.kill()
+                self._process.waitForFinished(1000)
+
+    def _read(self):
+        self._buffer += bytes(self._process.readAllStandardOutput())
+        *lines, self._buffer = self._buffer.split(b'\n')
+        for line in lines:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue  # not a protocol line
+            if not isinstance(message, dict):
+                continue
+            if 'error' in message:
+                self._fail(str(message['error']))
+            elif 'ready' in message:
+                self.device = str(message['ready'])
+                self.loaded.emit(self.device)
+            elif 'token' in message:
+                self._waiting = False
+                self.checked.emit(message)
+
+    def _fail(self, message):
+        if not self._closed:
+            self._closed = True
+            self.failed.emit(message.rstrip('.'))
+
+    def _finished(self, code, _status):
+        if not self._closed:
+            detail = bytes(self._process.readAllStandardError()).decode('utf-8', 'replace').strip().splitlines()
+            self._fail(detail[-1] if detail else f'the detector stopped (exit code {code})')
+
+    def _process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._fail('the detector process could not start')
 
 
 def format_key(width, height, fps):
@@ -126,6 +255,11 @@ class WebcamRecorderDialog(QDialog):
         self._process = None
         self._rotation_job = None
         self._recorded_ms = 0
+        self._checker = None
+        self._checker_error = None
+        self._check_token = 0
+        self._last_check = 0.
+        self._framing_history = deque(maxlen=3)
 
         self._devices = QMediaDevices(self)
         self._session = QMediaCaptureSession(self)
@@ -150,6 +284,20 @@ class WebcamRecorderDialog(QDialog):
         stack.addWidget(self.preview)
         layout.addWidget(preview_holder, 1)
         self._session.setVideoOutput(self.preview.item)
+
+        # Framing check: a box around the main person and a verdict under the preview.
+        self.framing_box = QGraphicsRectItem()
+        pen = QPen(QColor(FRAMING_BOX[True]), 3)
+        pen.setCosmetic(True)
+        self.framing_box.setPen(pen)
+        self.framing_box.setZValue(1)
+        self.framing_box.hide()
+        self.preview.scene().addItem(self.framing_box)
+        self.preview.item.videoSink().videoFrameChanged.connect(self._frame_for_check)
+        self.framing_label = QLabel()
+        self.framing_label.setWordWrap(True)
+        self.framing_label.hide()
+        layout.addWidget(self.framing_label)
 
         form = QFormLayout()
         form.setVerticalSpacing(10)
@@ -194,6 +342,13 @@ class WebcamRecorderDialog(QDialog):
         self.include_audio = QCheckBox('Record microphone audio')
         self.include_audio.setToolTip('Motion does not use audio. It can help line the clip up with other footage.')
         form.addRow('', self.include_audio)
+        self.check_framing = QCheckBox('Check full body in frame')
+        self.check_framing.setChecked(True)
+        self.check_framing.setToolTip('Use the person detector to warn when the head or feet are cut off, the person '
+                                      'is too far away or the picture is too dark. Display only: the recording is unchanged. '
+                                      'Runs on the GPU when available.')
+        self.check_framing.toggled.connect(self._framing_toggled)
+        form.addRow('', self.check_framing)
         layout.addLayout(form)
 
         self.status = QLabel()
@@ -240,7 +395,8 @@ class WebcamRecorderDialog(QDialog):
     # Choices -------------------------------------------------------------
     def _remembered(self):
         return {'camera': self.camera_choice, 'format': self.format_choice, 'portrait': self.portrait_button,
-                'flip': self.flip_button, 'countdown': self.countdown, 'audio': self.include_audio}
+                'flip': self.flip_button, 'countdown': self.countdown, 'audio': self.include_audio,
+                'framing': self.check_framing}
 
     def rotation(self):
         """Clockwise degrees that turn the camera picture upright: 0 for landscape, 90 or 270 for portrait."""
@@ -252,6 +408,90 @@ class WebcamRecorderDialog(QDialog):
         self.flip_button.setVisible(self.portrait_button.isChecked())
         self.preview.set_rotation(self.rotation())
         self._label_formats()
+        self._reset_framing()
+
+    # Framing check -------------------------------------------------------
+    def _framing_active(self):
+        return self.check_framing.isChecked() and self._camera is not None
+
+    def _framing_toggled(self, *_):
+        if self._framing_active() and self._checker is None and self._checker_error is None and self.isVisible():
+            self._checker = FramingChecker(self)
+            self._checker.checked.connect(self._framing_result)
+            self._checker.failed.connect(self._framing_failed)
+            self._checker.loaded.connect(lambda _device: self._reset_framing())
+            self._checker.start()
+        self._reset_framing()
+
+    def _reset_framing(self):
+        """Forget results from an earlier camera or orientation and show the checker's state."""
+        self._check_token += 1
+        self._framing_history.clear()
+        self.framing_box.hide()
+        if not self._framing_active():
+            self.framing_label.hide()
+        elif self._checker_error is not None:
+            self._show_framing('info', f'Framing check unavailable: {self._checker_error}.')
+        elif self._checker is None or self._checker.device is None:
+            self._show_framing('info', 'Loading the person detector…')
+        else:
+            self._show_framing('info', 'Checking framing…')
+
+    def _show_framing(self, kind, text):
+        self.framing_label.setText(text)
+        set_appearance_style(self.framing_label, FRAMING_STYLES[kind])
+        self.framing_label.show()
+
+    def _frame_for_check(self, frame):
+        checker = self._checker
+        if checker is None or checker.device is None or not self._framing_active() or not frame.isValid():
+            return
+        cpu = checker.device == 'cpu'
+        if cpu and self._recorder_busy():
+            # Without a GPU the detector would compete with the encoder for the CPU.
+            if self.framing_box.isVisible() or not self.framing_label.text().startswith('Framing check pauses'):
+                self.framing_box.hide()
+                self._show_framing('info', 'Framing check pauses while recording (no GPU).')
+            return
+        now = time.monotonic()
+        if now - self._last_check < (1. if cpu else .25) or not checker.idle():
+            return
+        image = frame.toImage()
+        if image.isNull():
+            return
+        self._last_check = now
+        if image.width() > 640:
+            image = image.scaledToWidth(640, Qt.TransformationMode.FastTransformation)
+        image = image.convertToFormat(QImage.Format.Format_RGB888)
+        rows = np.frombuffer(image.constBits(), np.uint8, count=image.sizeInBytes()).reshape(image.height(), image.bytesPerLine())
+        picture = rows[:, :image.width() * 3].reshape(image.height(), image.width(), 3)
+        # Judge the picture as it is shown and saved: portrait frames are turned upright first.
+        turns = {90: -1, 270: 1}.get(self.rotation(), 0)
+        checker.submit(np.ascontiguousarray(np.rot90(picture, turns)), self._check_token)
+
+    def _framing_result(self, result):
+        if result['token'] != self._check_token or not self._framing_active():
+            return
+        self._framing_history.append(assess_framing(result['boxes'], result['width'], result['height'],
+                                                    result['brightness']))
+        # Majority of the last few checks, so a single odd detection does not make the verdict flicker.
+        good = 2 * sum(v[0] for v in self._framing_history) > len(self._framing_history)
+        ok, message, box = next(v for v in reversed(self._framing_history) if v[0] == good)
+        self._show_framing('ok' if ok else 'problem', message)
+        if box is None:
+            self.framing_box.hide()
+            return
+        area = self.preview.item.sceneBoundingRect()
+        self.framing_box.setRect(QRectF(area.left() + box[0] * area.width(), area.top() + box[1] * area.height(),
+                                        (box[2] - box[0]) * area.width(), (box[3] - box[1]) * area.height()))
+        pen = self.framing_box.pen()
+        pen.setColor(QColor(FRAMING_BOX[ok]))
+        self.framing_box.setPen(pen)
+        self.framing_box.show()
+
+    def _framing_failed(self, message):
+        self._checker_error = message.rstrip('.')
+        self._reset_framing()
 
     def _label_formats(self):
         portrait = self.rotation() != 0
@@ -318,6 +558,7 @@ class WebcamRecorderDialog(QDialog):
             self._set_status('No webcam found. Connect one and it will appear here. '
                              'If one is connected, check Windows Settings > Privacy & security > Camera '
                              'and allow desktop apps to use it.', error=True)
+            self._reset_framing()
             self._update_controls()
             return
         self._camera = QCamera(device, self)
@@ -325,6 +566,8 @@ class WebcamRecorderDialog(QDialog):
         self._session.setCamera(self._camera)
         self._apply_format()
         self._camera.start()
+        # After the window restores the remembered choices, so a disabled check never loads the detector.
+        QTimer.singleShot(0, self._framing_toggled)
         self._set_status(f'Recordings are saved in {RECORDINGS}')
         self._update_controls()
 
@@ -534,6 +777,9 @@ class WebcamRecorderDialog(QDialog):
             remember(self._remembered(), CHOICES, self._kept)
         except (OSError, ValueError):
             pass
+        if self._checker is not None:
+            self._checker.stop()
+            self._checker = None
         if self._camera is not None:
             self._camera.stop()
         super().done(result)
