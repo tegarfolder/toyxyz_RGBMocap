@@ -183,7 +183,7 @@ def draw_objects(view, painter, native, clear_depth):
                 renderer.load(asset)
                 # Multiple objects share immutable topology, not vertex poses.
                 renderer.deform(vertices, (row['id'], frame, vertices.tobytes()))
-                renderer.draw(*view._paint_camera, view.width(), view.height(), color, clear_depth=clear_depth)
+                renderer.draw(*view._paint_camera, view.width(), view.height(), color, clear_depth=clear_depth, fov=view.vertical_fov())
                 clear_depth = False
             else:
                 xy, depth, _ = view.project(vertices)

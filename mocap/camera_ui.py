@@ -327,10 +327,13 @@ class CameraTools:
         item=w.view_choice.model().item(w.view_choice.findText('Camera Preview'))
         if item is not None:item.setEnabled(not native_soma)
         w.viewport_checks['show_cameras'].setVisible(not native_soma)
+        if getattr(w,'camera_view_check',None) is not None:
+            w.camera_view_check.setVisible(not native_soma)
+            if native_soma:w.camera_view_check.setChecked(False)
         if native_soma and self.preview():
             w.view_choice.setCurrentText(view.view_name)
         left=w.video_view.show_observations and w.project is not None and w.preview_data is not None
-        wanted=(view.show_cameras or self.preview() or left or self.edit_project is not None) and not native_soma
+        wanted=(view.show_cameras or view.camera_view or self.preview() or left or self.edit_project is not None) and not native_soma
         background=self.edit_project is None and self.background_options().get(w.model_choice.currentData(),False)
         project=w.project
         if (w.people_root is not None and w.scene_data and w.scene_data.by_project

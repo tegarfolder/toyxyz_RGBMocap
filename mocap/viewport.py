@@ -24,6 +24,7 @@ ViewportBase = QOpenGLWidget if OPENGL_VIEW else QWidget
 
 class MotionView(ViewportBase):
     view_changed = Signal(str)
+    camera_view_changed = Signal(bool)
     GRID_HALF_EXTENT = 10.0
     GRID_SPACING = 0.25
 
@@ -96,7 +97,7 @@ class MotionView(ViewportBase):
         self.body_contacts = None
         self.show_body_contact_labels = False
         self.show_names = True
-        self.show_cameras=False;self.camera_records=[];self.camera_message='';self.camera_translation_scale=0.
+        self.show_cameras=False;self.camera_records=[];self.camera_message='';self.camera_translation_scale=0.;self.camera_view=False;self.camera_view_choice=lambda:0
         self.actor_name = 'Person 1'
         self.scene_names = {}
         self.name_labels_presented = []
@@ -246,7 +247,7 @@ class MotionView(ViewportBase):
             shared=next((r for r in self.target_renderers.values() if r.shared is None and r.topology_key==topology),None) if asset.get('mode')=='raw' else None
             self.target_renderers[slot]=RigRenderer(shared)
         renderer=self.target_renderers[slot];renderer.load(asset);renderer.deform(frame,key)
-        renderer.draw(*self._paint_camera,self.width(),self.height(),color,transform=transform,clear_depth=clear_depth)
+        renderer.draw(*self._paint_camera,self.width(),self.height(),color,transform=transform,clear_depth=clear_depth,fov=self.vertical_fov())
 
     def draw_bones(self,painter,actors=None):
         if not self.show_bones:return
@@ -285,7 +286,7 @@ class MotionView(ViewportBase):
                 renderer.load(asset);renderer.deform(frame,(asset['key'],index))
                 palette=colors.get(slot)
                 style=dict(color=palette[0],edge_color=palette[1]) if palette else {}
-                renderer.draw(*self._paint_camera,self.width(),self.height(),transform=transform,
+                renderer.draw(*self._paint_camera,self.width(),self.height(),fov=self.vertical_fov(),transform=transform,
                               clear_depth=ordinal==0,**style)
             for slot in list(self.bone_renderers):
                 if slot not in used:self.bone_renderers.pop(slot).close()
@@ -444,7 +445,7 @@ class MotionView(ViewportBase):
         if not self.follow and self.joints is not None:
             span = self.scene_span
         aspect = max(0.4, self.width() / max(1, self.height()))
-        self.distance = max(1.0, span * 0.60 / math.tan(math.radians(20)) / min(1.0, aspect))
+        self.distance = max(1.0, span * 0.60 / self.tan_half_fov() / min(1.0, aspect))
         self.auto_fit = True
         self.update()
 
@@ -461,7 +462,7 @@ class MotionView(ViewportBase):
             for _, _, (center, axes, size) in object_draws(self):
                 radius = np.linalg.norm(center-self.target()) + np.linalg.norm(size) / 2
                 aspect = max(.4, self.width()/max(1, self.height()))
-                self.distance = max(self.distance, radius * 1.2 / math.tan(math.radians(20)) / min(1., aspect))
+                self.distance = max(self.distance, radius * 1.2 / self.tan_half_fov() / min(1., aspect))
         if self.character_workspace and OPENGL_VIEW and self.isValid():
             bounds=[]
             self.makeCurrent()
@@ -479,7 +480,7 @@ class MotionView(ViewportBase):
                 if self.joints is None and self.people_scene is None:self.scene_center=center
                 span=2*float(np.max(np.linalg.norm(points-self.target(),axis=1)))
                 aspect=max(.4,self.width()/max(1,self.height()))
-                self.distance=max(self.distance,span*.60/math.tan(math.radians(20))/min(1.,aspect))
+                self.distance=max(self.distance,span*.60/self.tan_half_fov()/min(1.,aspect))
                 self.update()
 
     def set_follow(self, enabled):
@@ -487,6 +488,7 @@ class MotionView(ViewportBase):
         self.frame_all()
 
     def set_view(self, name, fit=True):
+        self.set_camera_view(False)
         self.yaw, self.pitch = {"Perspective": (-2.76, .20), "Front": (math.pi, 0),
             "Back": (0, 0), "Right": (math.pi / 2, 0), "Left": (-math.pi / 2, 0),
             "Top": (0, math.pi / 2 - .001), "Bottom": (0, -math.pi / 2 + .001)}[name]
@@ -498,7 +500,63 @@ class MotionView(ViewportBase):
             self.update()
         self.view_changed.emit(name)
 
+    def camera_view_pose(self):
+        """Saved-camera eye, basis, vertical half-angle tangent, camera and image scale; None uses the user view."""
+        if (not self.camera_view or not self.camera_records or self.camera_edit is not None
+                or self.first_person_camera_edit is not None):
+            return None
+        from .camera_tracks import at, intrinsics_at
+        index = min(max(0, int(self.camera_view_choice() or 0)), len(self.camera_records) - 1)
+        camera = self.camera_records[index][0]
+        matrix = at(camera, self.scene_time, self.camera_translation_scale)
+        if matrix is None:
+            return None
+        # Saved cameras are world-to-camera in CV axes (+X right, +Y down, +Z forward),
+        # the same transform used to draw the camera frustums.
+        rotation, translation = matrix[:3, :3], matrix[:3, 3]
+        eye = -rotation.T @ translation
+        basis = np.array([rotation[0], -rotation[1], rotation[2]])
+        k = intrinsics_at(camera, self.scene_time)
+        width, height = camera['size']
+        scale = min(self.width() / width, self.height() / height)
+        return eye, basis, self.height() * .5 / max(1e-6, k[1, 1] * scale), camera, scale
+
+    def tan_half_fov(self):
+        pose = self.camera_view_pose()
+        return math.tan(math.radians(20)) if pose is None else pose[2]
+
+    def vertical_fov(self):
+        return math.degrees(2 * math.atan(self.tan_half_fov()))
+
+    def set_camera_view(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self.camera_view:
+            return
+        self.camera_view = enabled
+        self.camera_view_changed.emit(enabled)
+        self.update()
+
+    def leave_camera_view(self):
+        """Continue from the saved camera's angle in the free user view, then turn Camera View off."""
+        pose = self.camera_view_pose()
+        if pose is not None:
+            eye, forward = pose[0], pose[1][2]
+            target = self.target()
+            depth = float(np.clip((target - eye) @ forward, .4, 80))
+            self.yaw = math.atan2(-forward[0], -forward[2])
+            self.pitch = float(np.clip(math.asin(float(np.clip(-forward[1], -1, 1))), -1.45, 1.55))
+            self.distance = depth
+            self.pan = self.pan + eye + forward * depth - target
+            self.auto_fit = False
+            if self.view_name != "Perspective":
+                self.view_name = "Perspective"
+                self.view_changed.emit("Perspective")
+        self.set_camera_view(False)
+
     def camera(self):
+        pose = self.camera_view_pose()
+        if pose is not None:
+            return pose[0], pose[1]
         target = self.target()
         offset = self.distance * np.array([math.sin(self.yaw) * math.cos(self.pitch),
                                           math.sin(self.pitch), math.cos(self.yaw) * math.cos(self.pitch)])
@@ -512,7 +570,7 @@ class MotionView(ViewportBase):
     def project(self, points):
         eye, basis = self._paint_camera if self._paint_camera is not None else self.camera()
         view = (np.asarray(points) - eye) @ basis.T
-        focal = self.height() * 0.5 / math.tan(math.radians(20))
+        focal = self.height() * 0.5 / self.tan_half_fov()
         depth = np.maximum(view[..., 2], 0.03)
         xy = np.stack([self.width() / 2 + view[..., 0] * focal / depth,
                        self.height() / 2 - view[..., 1] * focal / depth], axis=-1)
@@ -527,6 +585,7 @@ class MotionView(ViewportBase):
         if event.button() == Qt.LeftButton:
             for center, name in reversed(self._gizmo_hits):
                 if (event.position() - center).manhattanLength() <= 14:
+                    self.leave_camera_view()
                     self.set_view(name, fit=False)
                     self.drag_point = None
                     event.accept()
@@ -582,6 +641,7 @@ class MotionView(ViewportBase):
                             if (event.position() - center).manhattanLength() <= 14), None)
             self.setCursor(Qt.PointingHandCursor if hovered else Qt.ArrowCursor)
             return
+        self.leave_camera_view()
         delta = event.position() - self.drag_point
         if event.buttons() & Qt.LeftButton and not event.modifiers() & Qt.ShiftModifier:
             self.yaw -= delta.x() * 0.008
@@ -591,19 +651,21 @@ class MotionView(ViewportBase):
                 self.view_changed.emit("Perspective")
         elif event.buttons() & (Qt.RightButton | Qt.MiddleButton | Qt.LeftButton):
             _, basis = self.camera()
-            scale = 2 * self.distance * math.tan(math.radians(20)) / max(1, self.height())
+            scale = 2 * self.distance * self.tan_half_fov() / max(1, self.height())
             self.pan += (-basis[0] * delta.x() + basis[1] * delta.y()) * scale
         self.auto_fit = False
         self.drag_point = event.position()
         self.request_camera_update()
 
     def wheelEvent(self, event):
+        self.leave_camera_view()
         self.distance = np.clip(self.distance * math.exp(-event.angleDelta().y() / 120 * 0.12), 0.4, 80)
         self.auto_fit = False
         self.request_camera_update()
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
+        self.set_camera_view(False)
         self.frame_all()
 
     def resizeEvent(self, event):
@@ -663,7 +725,7 @@ class MotionView(ViewportBase):
                 if key not in self.character_renderers:self.character_renderers[key]=CharacterRenderer()
                 renderer=self.character_renderers[key]
                 renderer.load(data['asset'],data['palette']);renderer.deform(matrix,(key,frame))
-                renderer.draw(*self._paint_camera,self.width(),self.height(),transform=transform,clear_depth=clear)
+                renderer.draw(*self._paint_camera,self.width(),self.height(),fov=self.vertical_fov(),transform=transform,clear_depth=clear)
                 if self.show_names:
                     from .name_overlay import character_points
                     points=character_points(data['asset'].get('name_samples'),matrix,
@@ -852,7 +914,7 @@ class MotionView(ViewportBase):
         eye,basis=self._paint_camera
         view=clip_polygon(corners,eye,basis)
         if len(view)>=3:
-            focal=self.height()*.5/math.tan(math.radians(20))
+            focal=self.height()*.5/self.tan_half_fov()
             xy=view[:,:2]*focal/view[:,2:]
             xy[:,0]+=self.width()/2;xy[:,1]=self.height()/2-xy[:,1]
             tint=QColor(COLOR);tint.setAlpha(24)
@@ -887,7 +949,7 @@ class MotionView(ViewportBase):
                     if visible_a != visible_b:
                         clipped.append(a+(b-a)*((.08-a[2])/(b[2]-a[2])))
                 view=np.asarray(clipped)
-            focal=self.height()*.5/math.tan(math.radians(20))
+            focal=self.height()*.5/self.tan_half_fov()
             xy=view[:,:2]*focal/view[:,2:]
             xy[:,0]+=self.width()/2
             xy[:,1]=self.height()/2-xy[:,1]
@@ -933,7 +995,7 @@ class MotionView(ViewportBase):
                 self.mesh_renderer.deform(self.mesh_frames[index],(str(self.path),id(self.mesh_frames),index))
                 self.mesh_renderer.draw(*self._paint_camera,self.width(),self.height(),
                     (self.body_color.redF(),self.body_color.greenF(),self.body_color.blueF()),
-                    transform=None if self.camera_edit is None else self.camera_edit.transform)
+                    transform=None if self.camera_edit is None else self.camera_edit.transform,fov=self.vertical_fov())
                 self.mesh_presented_index = index
             except Exception as error:
                 self.mesh_error = "Cannot render SMPL-X Mesh: " + str(error)
@@ -1014,7 +1076,7 @@ class MotionView(ViewportBase):
                     renderer.deform(mesh[frame],(str(take.project),id(mesh),frame))
                     color=QColor(self.scene_colors.get(take.ident,'#b5b5b5'))
                     renderer.draw(*self._paint_camera,self.width(),self.height(),
-                        (color.redF(),color.greenF(),color.blueF()),transform=self.scene_draw_transform(take),clear_depth=slot==0)
+                        (color.redF(),color.greenF(),color.blueF()),transform=self.scene_draw_transform(take),clear_depth=slot==0,fov=self.vertical_fov())
                     self.scene_presented[take.ident]=(str(take.project),frame)
                     if take.ident==self.scene_selected:self.mesh_presented_index=frame
                 for ident in list(self.scene_renderers):
@@ -1057,7 +1119,7 @@ class MotionView(ViewportBase):
                 if len(behind):
                     factor = (0.08 - behind[:, 2]) / (front[:, 2] - behind[:, 2])
                     view[mask, endpoint] = behind + (front - behind) * factor[:, None]
-            focal = self.height() * 0.5 / math.tan(math.radians(20))
+            focal = self.height() * 0.5 / self.tan_half_fov()
             xy = view[:, :, :2] * focal / np.maximum(view[:, :, 2:], 0.08)
             xy[:, :, 0] += self.width() / 2
             xy[:, :, 1] = self.height() / 2 - xy[:, :, 1]
@@ -1201,7 +1263,27 @@ class MotionView(ViewportBase):
             painter.drawText(self.rect().adjusted(25,60,-25,-60),Qt.AlignCenter|Qt.TextWordWrap,
                 self._empty_people_notice)
         painter.setPen(QColor(theme_color("#dedede")))
-        painter.drawText(18, ui_px(23), "User Perspective" if self.view_name == "Perspective" else self.view_name + " Perspective")
+        lens = self.camera_view_pose() if self.camera_view else None
+        if lens is not None:
+            # Shade outside the camera image so the recorded framing is visible.
+            frame = QRectF((self.width() - lens[3]['size'][0] * lens[4]) / 2, (self.height() - lens[3]['size'][1] * lens[4]) / 2,
+                           lens[3]['size'][0] * lens[4], lens[3]['size'][1] * lens[4])
+            painter.save()
+            for band in (QRectF(0, 0, self.width(), frame.top()), QRectF(0, frame.bottom(), self.width(), self.height() - frame.bottom()),
+                         QRectF(0, frame.top(), frame.left(), frame.height()), QRectF(frame.right(), frame.top(), self.width() - frame.right(), frame.height())):
+                if band.width() > .5 and band.height() > .5:
+                    painter.fillRect(band, QColor(0, 0, 0, 150))
+            painter.setPen(QPen(QColor('#ffae42'), 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(frame.adjusted(.5, .5, -.5, -.5))
+            painter.restore()
+        elif self.camera_view and not self.show_cameras:
+            painter.setPen(QColor(theme_color('#e8c38d')))
+            painter.drawText(self.rect().adjusted(18, ui_px(84), -18, -18), Qt.AlignTop | Qt.TextWordWrap,
+                             'Camera View: ' + (self.camera_message or 'no saved camera for this frame. Showing the user view.'))
+        painter.setPen(QColor(theme_color("#dedede")))
+        painter.drawText(18, ui_px(23), "Camera View · " + str(lens[3]['name']) if lens is not None else
+                         "User Perspective" if self.view_name == "Perspective" else self.view_name + " Perspective")
         if correction_plane_visible:
             from .floor_overlay import COLOR,label
             title,status=label(self.correction_floor,self.grid_floor,self.correction_floor_auto,

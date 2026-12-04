@@ -178,9 +178,9 @@ class MeshRenderer:
         self.frame_key = key
         self.dispatches += 1
 
-    def draw(self, eye, basis, width, height, color=(.71,.71,.71),transform=None,clear_depth=True):
+    def draw(self, eye, basis, width, height, color=(.71,.71,.71),transform=None,clear_depth=True,fov=40.):
         projection = QMatrix4x4()
-        projection.perspective(40,width/max(1,height),.03,2000)
+        projection.perspective(fov,width/max(1,height),.03,2000)
         view = np.eye(4)
         view[:3,:3] = basis * np.array([[1],[1],[-1]])
         view[:3,3] = -view[:3,:3] @ eye

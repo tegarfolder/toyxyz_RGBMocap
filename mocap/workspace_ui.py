@@ -302,6 +302,16 @@ def build_workspace(w):
             w.motion_view.update()
         check.toggled.connect(toggle)
         viewport_footer.addWidget(check)
+    w.camera_view_check = QCheckBox("Camera View")
+    w.camera_view_check.setToolTip(tooltip_text('Look through the saved reconstruction camera: the 3D view follows its position, angle and lens over time. MAMMA uses the selected camera. Orbit, pan or zoom to continue freely from this angle. Display only.'))
+    w.motion_view.camera_view_choice = lambda: max(0, getattr(w, 'mamma_active_camera', 0)) if w.model_choice.currentData() == 'mamma' else 0
+    def camera_view_toggled(enabled):
+        w.motion_view.set_camera_view(enabled)
+        w.camera_tools.sync()
+    w.camera_view_check.toggled.connect(camera_view_toggled)
+    w.motion_view.camera_view_changed.connect(w.camera_view_check.setChecked)
+    w.video_view.frame_presented.connect(lambda *_: w.motion_view.camera_view and w.motion_view.update())
+    viewport_footer.addWidget(w.camera_view_check)
     w.follow_actor = QCheckBox("Follow Actor")
     w.follow_actor.setToolTip(tooltip_text('Move the viewing camera with the person during playback. Does not change the animation.'))
     w.follow_actor.setChecked(True)

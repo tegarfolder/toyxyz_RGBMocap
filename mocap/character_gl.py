@@ -96,10 +96,10 @@ class CharacterRenderer(MeshRenderer):
         self.asset_key=asset['key'];self.frame_key=None
         self.check('character load')
 
-    def draw(self,eye,basis,width,height,color=(.71,.71,.71),transform=None,clear_depth=True):
+    def draw(self,eye,basis,width,height,color=(.71,.71,.71),transform=None,clear_depth=True,fov=40.):
         if not self.batches:
-            return super().draw(eye,basis,width,height,color,transform,clear_depth)
-        projection=QMatrix4x4();projection.perspective(40,width/max(1,height),.03,2000)
+            return super().draw(eye,basis,width,height,color,transform,clear_depth,fov)
+        projection=QMatrix4x4();projection.perspective(fov,width/max(1,height),.03,2000)
         view=np.eye(4);view[:3,:3]=basis*np.array([[1],[1],[-1]]);view[:3,3]=-view[:3,:3]@eye
         shader=self.textured;gl=self.gl;shader.bind()
         shader.setUniformValue('mvp',projection*QMatrix4x4(*view.ravel().tolist()))
