@@ -17,7 +17,7 @@ from pathlib import Path
 from ..paths import HOME
 from . import identity, settings
 from .files import (ASSET, allowed, duplicate, inside, is_receipt, merge_json, publish, scan, Stamps, temporary_for)
-from .protocol import CHUNK, Client, RemoteError, file_digest
+from .protocol import CHUNK, Client, Disconnected, RemoteError, file_digest
 from .server import ENVIRONMENT, FLAGS
 
 PREFIX = '@@MOCAP@@'
@@ -43,14 +43,31 @@ def check_versions(info):
                           'Update both PCs to the same version, then restart RGB MoCap on both.')
 
 
-def connect(worker=None, timeout=None):
+def connect(worker=None, timeout=None, report=None):
     worker = worker or settings.current_worker()
     if worker is None:
         raise RemoteError('Enter the worker PC address in File > Remote and Backend Mode.')
     if not worker['key']:
         raise RemoteError('Enter the key shown in Backend Mode on the worker PC.')
-    client = Client(worker['address'], worker['port'], worker['key'], **({} if timeout is None else dict(timeout=timeout)))
+    client = Client(worker['address'], worker['port'], worker['key'], report=report,
+                    **({} if timeout is None else dict(timeout=timeout)))
     return client.open(socket.gethostname())
+
+
+def report_connection(message):
+    if not message:
+        message = 'Connected to the worker PC again.'
+        emit('info', message=message)
+    emit('progress', current=0, total=0, phase='reconnect', message=message)
+
+
+def cancel(worker, job):
+    """Stop a job whose relay was ended here. Without this it would go on for a while."""
+    client = connect(worker, timeout=20)
+    try:
+        client.call('/cancel', dict(job=job))
+    finally:
+        client.close()
 
 
 def test(worker):
@@ -144,13 +161,19 @@ class Project:
             atomic_json(path, state)
 
     def send(self):
+        # An earlier run of this project can still be active after a crash here.
+        self.call('/cancel')
         opened = self.call('/open')
         self.remote_root = opened['root']
         self.add_origins()
         self.manifest = (self.root / 'project.json').read_bytes()
         local, remote = scan(self.root), opened['files']
         self.floors = self.floor_table(local, to_worker=True)
-        changed = [name for name, stamp in local.items() if remote.get(name) != stamp]
+        # Receipts sent for other file times look unchanged but are outdated there,
+        # for example after a model was installed again on the worker.
+        outdated = opened['times'] != self.stamps.name()
+        changed = [name for name, stamp in local.items()
+                   if remote.get(name) != stamp or outdated and is_receipt(name, stamp[0])]
         # People takes link one video. Send it once and link it on the worker.
         available = {(Path(name).name, *stamp): name for name, stamp in local.items()
                      if stamp[0] >= BIG and remote.get(name) == stamp}
@@ -172,7 +195,7 @@ class Project:
                    and (name in opened['known'] or name.endswith('_pending.json'))]
         if copies or deleted:
             self.call('/changes', copy=copies, delete=deleted)
-        self.call('/commit', files=list(local))
+        self.call('/commit', files=list(local), times=self.stamps.name())
         self.sent = local
         self.before = self.call('/open')['files']
         wrong = [name for name, stamp in local.items() if self.before.get(name) != stamp]
@@ -182,21 +205,30 @@ class Project:
             emit('info', message=f'Sent {size_text(total)} to the worker PC.')
 
     def upload(self, name, stamp, progress):
-        path = inside(self.root, name)
+        path, before = inside(self.root, name), progress.done
         meta = dict(project=self.id, name=name, stamp=stamp)
-        if is_receipt(name, stamp[0]):
-            data = path.read_bytes()
-            data = replace_signatures(self.stamps.to_worker(data), self.floors)
-            self.client.request('/put', meta, data, hashlib.sha256(data).hexdigest()).read()
-            progress.add(len(data))
-            return
-        digest = file_digest(path)
-        with path.open('rb') as stream:
-            self.client.request('/put', meta, Meter(stream, progress), digest).read()
+        receipt = is_receipt(name, stamp[0])
+        if receipt:
+            data = replace_signatures(self.stamps.to_worker(path.read_bytes()), self.floors)
+        digest = hashlib.sha256(data).hexdigest() if receipt else file_digest(path)
+
+        def work():
+            progress.done = before
+            if receipt:
+                with self.client.network():
+                    self.client.request('/put', meta, data, digest).read()
+                progress.add(len(data))
+                return
+            with path.open('rb') as stream, self.client.network():
+                self.client.request('/put', meta, Meter(stream, progress), digest).read()
+        self.client.attempt(work)
 
     def fetch(self):
         """Bring back what the worker changed, without touching newer local edits."""
         remote, local = self.call('/open')['files'], scan(self.root)
+        if 'project.json' not in remote:
+            # Never read a removed copy as "these files were deleted on purpose".
+            raise RemoteError('The worker PC no longer has its copy of this project. Run the step again.')
         changed = []
         for name, stamp in remote.items():
             if not allowed(name):
@@ -224,7 +256,7 @@ class Project:
                 inside(self.root, name).unlink(missing_ok=True)
         local = scan(self.root)
         self.refresh(local)
-        self.call('/commit', files=list(local))
+        self.call('/commit', files=list(local), times=self.stamps.name())
         for name in sorted({asset for name in remote if name.endswith('_mesh.json')
                             for asset in self.mesh_asset(name)}):
             self.body_asset(name)
@@ -271,36 +303,47 @@ class Project:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def read(self, path, value, progress):
+    def read(self, path, value, progress, opened=None):
+        """Yield the content of one file; a cut-off answer counts as a lost connection."""
         body = json.dumps(value, ensure_ascii=False).encode('utf-8')
-        response = self.client.request(path, {}, body, hashlib.sha256(body).hexdigest())
-        while True:
-            data = response.read(CHUNK)
-            if not data:
-                break
+        with self.client.network():
+            response = self.client.request(path, {}, body, hashlib.sha256(body).hexdigest())
+        left = int(response.headers['Content-Length'])
+        if opened is not None:
+            opened(response)
+        while left:
+            with self.client.network():
+                data = response.read(min(CHUNK, left))
+                if not data:
+                    raise Disconnected('The connection to the worker PC was closed.')
+            left -= len(data)
             progress.add(len(data))
             yield data
 
     def download(self, name, stamp, progress, merge=False):
-        path = inside(self.root, name)
-        chunks = self.read('/get', dict(project=self.id, name=name), progress)
-        temporary = temporary_for(path)
-        try:
-            if is_receipt(name, stamp[0]):
-                data = self.stamps.to_local(b''.join(chunks))
-                if merge:
-                    from ..storage import atomic_json
-                    return atomic_json(path, merge_json(self.manifest, path.read_bytes(), data))
-                temporary.write_bytes(data)
-            else:
-                with temporary.open('wb') as stream:
-                    for data in chunks:
-                        stream.write(data)
-            if temporary.stat().st_size != stamp[0]:
-                raise RemoteError('A result file did not arrive completely. Run the step again.')
-            publish(temporary, path, stamp)
-        finally:
-            temporary.unlink(missing_ok=True)
+        path, before = inside(self.root, name), progress.done
+
+        def work():
+            progress.done = before
+            chunks = self.read('/get', dict(project=self.id, name=name), progress)
+            temporary = temporary_for(path)
+            try:
+                if is_receipt(name, stamp[0]):
+                    data = self.stamps.to_local(b''.join(chunks))
+                    if merge:
+                        from ..storage import atomic_json
+                        return atomic_json(path, merge_json(self.manifest, path.read_bytes(), data))
+                    temporary.write_bytes(data)
+                else:
+                    with temporary.open('wb') as stream:
+                        for data in chunks:
+                            stream.write(data)
+                if temporary.stat().st_size != stamp[0]:
+                    raise RemoteError('A result file changed while it was received. Run the step again.')
+                publish(temporary, path, stamp)
+            finally:
+                temporary.unlink(missing_ok=True)
+        self.client.attempt(work)
 
     def mesh_asset(self, name):
         try:
@@ -315,19 +358,23 @@ class Project:
         path = identity.body_assets() / name
         if path.is_file():
             return
-        body = json.dumps(dict(name=name)).encode('utf-8')
-        response = self.client.request('/asset', {}, body, hashlib.sha256(body).hexdigest())
-        size, stamp = int(response.headers['Content-Length']), int(response.headers['X-Mocap-Time'])
-        progress = Progress('Receiving the body surface (first time only)', size)
-        temporary = temporary_for(path)
-        try:
-            with temporary.open('wb') as stream:
-                while data := response.read(CHUNK):
-                    stream.write(data)
-                    progress.add(len(data))
-            publish(temporary, path, [size, stamp])
-        finally:
-            temporary.unlink(missing_ok=True)
+
+        def work():
+            header = {}
+
+            def opened(response):
+                header.update(stamp=[int(response.headers['Content-Length']), int(response.headers['X-Mocap-Time'])])
+                progress.total, progress.done = header['stamp'][0], 0
+            progress = Progress('Receiving the body surface (first time only)', 0)
+            temporary = temporary_for(path)
+            try:
+                with temporary.open('wb') as stream:
+                    for data in self.read('/asset', dict(name=name), progress, opened):
+                        stream.write(data)
+                publish(temporary, path, header['stamp'])
+            finally:
+                temporary.unlink(missing_ok=True)
+        self.client.attempt(work)
 
     # Paths ----------------------------------------------------------------------
 
@@ -371,11 +418,11 @@ def job_request(project, stage, arguments):
     return value
 
 
-def run(stage, arguments):
+def run(job, stage, arguments):
     worker = settings.current_worker()
     place = (worker or {}).get('name') or (worker or {}).get('address') or 'worker PC'
     emit('progress', current=0, total=0, phase='connect', message=f'Connecting to {place}')
-    client = connect(worker)
+    client = connect(worker, report=report_connection)
     info = client.call('/info', {})
     check_versions(info)
     from ..models import STAGE_REQUIREMENTS
@@ -392,12 +439,13 @@ def run(stage, arguments):
         raise RemoteError('This project uses an older layout. Create a new project from the video to use Remote Mode.')
     project = Project(client, root, stamps)
     project.send()
-    request = job_request(project, stage, arguments)
+    request = dict(job_request(project, stage, arguments), job=job)
     client.close()
     held, code, waiting = [], None, None
-    for item in client.stream('/run', request):
+    for item in client.run(request):
         if 'wait' in item:
-            text = f"Waiting for the worker PC: {item['wait']} job{'s' if item['wait'] != 1 else ''} ahead ({item['running']})"
+            running = 'its own work' if item['running'] == 'This PC' else item['running']
+            text = f"Waiting for the worker PC: {item['wait']} job{'s' if item['wait'] != 1 else ''} ahead ({running})"
             if text != waiting:
                 emit('info', message=text)
             waiting = text
@@ -423,12 +471,15 @@ def run(stage, arguments):
             emit('progress', current=0, total=0, phase='start', message=f'Processing on {place}')
         else:
             print(flush=True)  # An empty line: the window sees activity, the Console shows nothing.
-    if code is None:
-        raise RemoteError('The worker PC stopped before the job finished. Run it again to continue.')
     # A failed stage also saves its state, and finished parts are not repeated.
     project.fetch()
     for line in held:
         print(line, flush=True)
+    client.report = None  # The result is here. Nothing below is worth waiting for.
+    try:
+        client.call('/cancel', dict(job=job))
+    except (RemoteError, OSError):
+        pass
     client.close()
     return code
 
@@ -461,13 +512,14 @@ def main(arguments):
         output.reconfigure(encoding='utf-8', errors='backslashreplace')
     if arguments[0] == 'hold':
         return hold(arguments[1:])
+    _, job, stage, *rest = arguments
     try:
-        return run(arguments[1], arguments[2:])
+        return run(job, stage, rest)
     except RemoteError as error:
-        emit('failed', stage=arguments[1], message=str(error))
+        emit('failed', stage=stage, message=str(error))
     except (OSError, ValueError, KeyError) as error:
         import traceback
         traceback.print_exc()
         from ..storage import path_error_message
-        emit('failed', stage=arguments[1], message='Remote processing failed. ' + path_error_message(error))
+        emit('failed', stage=stage, message='Remote processing failed. ' + path_error_message(error))
     return 1

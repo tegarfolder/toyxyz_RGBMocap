@@ -17,6 +17,7 @@ without the AI runtimes is not available yet.
 2. On each team PC, open the same window and choose **Remote Mode**. Enter the
    address and the key, then press **Test Connection**.
 3. Choose ExMR and work as usual. The button at the top right shows the mode.
+   Click it to see the worker's queue.
 
 ## Change the worker PC
 
@@ -36,11 +37,35 @@ worker with the same model files reuses finished ExMR steps.
 - Only changed project files are sent. The original video is not sent, only the
   prepared clip.
 - The worker runs one job at a time. Its own jobs wait in the same queue.
-- **Cancel** stops the job on the worker. If the connection drops, the job stops
-  too. Run the step again to continue from the last finished part.
-- The worker keeps temporary copies in `cache\remote\projects`. While no job is
-  running you can delete them. They are sent again when needed.
+- **Cancel** stops the job on the worker and frees its place in the queue.
 - Other motion models and SAM 3.1 tracking still run on the team PC.
+
+## Queue
+
+The **Worker Queue** window shows which PC runs or waits, the step, the progress
+and the time. Team PCs and the worker see the same list. They see PC names and
+steps, not project names.
+
+## Lost connection
+
+The job goes on while a team PC is disconnected. The team PC tries to reconnect
+for 10 minutes, then gives up. After reconnecting it continues where it stopped,
+also in the middle of sending or receiving files. A waiting job keeps its place,
+but others may go first while its PC is away.
+
+The worker stops a job when its team PC stays away for 15 minutes, or when RGB
+MoCap is closed on the worker. Run the step again to continue from the last
+finished part.
+
+## Storage on the worker
+
+The worker keeps temporary project copies in `cache\remote\projects`, so only
+changes need to be sent. It removes a copy after 7 days without use. Change this
+with **Keep copies for** in the Backend Mode settings. When less than 10 GB is
+free on the drive, the oldest copies go earlier. Copies in use are never removed.
+
+**Clear Copies** in the Worker Queue window on the worker removes them now, except
+those used in the last 10 minutes. Projects on the team PCs are not affected.
 
 ## Security
 

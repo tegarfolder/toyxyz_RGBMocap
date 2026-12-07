@@ -11,6 +11,7 @@ DEFAULT_PORT = 47168
 OFF, BACKEND, REMOTE = 'off', 'backend', 'remote'
 MODES = (OFF, BACKEND, REMOTE)
 MIN_KEY = 12
+KEEP_DAYS = 7  # Unused project copies on the worker PC.
 # Stages of an ExMR project that need AI models or the body model.
 WORKER_STAGES = frozenset({'people', 'person', 'track', 'exmr_preprocess', 'exmr_features', 'exmr',
                            'exmr_batch', 'correct', 'export', 'mesh', 'rig'})
@@ -43,6 +44,10 @@ def clean_port(value):
     return value if 1024 <= value <= 65535 else DEFAULT_PORT
 
 
+def clean_days(value):
+    return value if type(value) is int and 1 <= value <= 365 else KEEP_DAYS
+
+
 def _worker(value):
     if not isinstance(value, dict):
         return None
@@ -66,7 +71,8 @@ def normalize(value):
     if not any(worker['address'] == selected for worker in workers):
         selected = workers[0]['address'] if workers else ''
     return dict(mode=mode if mode in MODES else OFF, worker=selected, workers=workers,
-                backend=dict(port=clean_port(backend.get('port')), key=clean_key(backend.get('key'))))
+                backend=dict(port=clean_port(backend.get('port')), key=clean_key(backend.get('key')),
+                             keep_days=clean_days(backend.get('keep_days'))))
 
 
 def load():

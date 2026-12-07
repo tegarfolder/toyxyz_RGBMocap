@@ -4,13 +4,15 @@ This is a separate process owned by the app window. It accepts signed requests
 for known processing stages inside its own job folders, and runs them one at a
 time through the same worker command as the desktop. It never accepts a command
 line, a path outside a job folder or a download from the internet.
+
+A job belongs to this process, not to the connection that started it. A team PC
+that loses the network can connect again and continue reading the same job.
 """
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
-import queue
 import re
 import secrets
 import shutil
@@ -19,15 +21,16 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ..paths import HOME, ROOT, worker_command
-from . import identity, settings
+from . import copies, identity, settings
 from .files import ASSET, duplicate, inside, publish, scan, temporary_for
 from .protocol import CHUNK, HEARTBEAT, MAX_JSON, PROTOCOL, RemoteError, session_key, sign
 
-PROJECT = re.compile(r'[0-9a-f]{16}')
+JOB = re.compile(r'[0-9a-f]{32}')
 VALUE = re.compile(r'[A-Za-z0-9_.+-]{1,64}')
 FLAGS = {'--force': 0, '--result': 1, '--person-id': 1, '--first-frame': 1, '--end-frame': 1, '--floor': 1,
          '--correction-preset': 1, '--correction-mode': 1, '--foot-lock': 1, '--hand-lock': 1,
@@ -36,10 +39,19 @@ ENVIRONMENT = {'RGB_MOCAP_COMPUTE_MODE', 'RGB_MOCAP_RESOURCE_SAFETY', 'RGB_MOCAP
 MAX_FILE = 64 * 1024 ** 3
 FREE_SPACE = 3 * 1024 ** 3
 SESSION_SECONDS = 24 * 3600
+GRACE = 15 * 60           # A job without its team PC is stopped after this time.
+KEEP_RESULT = 12 * 3600   # A finished job waits this long to be collected.
+MAX_OUTPUT = 32 * 1024 ** 2
+GONE = ('The worker PC no longer has this job. RGB MoCap was restarted there, or the connection was lost for too long. '
+        'Run the step again to continue from the last finished part.')
+
+
+printing = threading.Lock()
 
 
 def emit(state, **value):
-    print('@@MOCAP@@' + json.dumps(dict(type='backend', state=state, **value), ensure_ascii=False), flush=True)
+    with printing:
+        print('@@MOCAP@@' + json.dumps(dict(type='backend', state=state, **value), ensure_ascii=False), flush=True)
 
 
 def local_network(address):
@@ -48,42 +60,147 @@ def local_network(address):
     return value.is_loopback or value.is_private or value.is_link_local
 
 
+class Ticket:
+    """A place in the line. The worker PC's own jobs use this directly."""
+
+    def __init__(self, pc, stage=''):
+        self.pc, self.stage = pc, stage
+        self.since, self.percent = time.monotonic(), None
+
+    def connected(self):
+        return True
+
+
 class JobQueue:
     """First come, first served. The worker PC's own jobs wait in the same line."""
 
     def __init__(self):
         self.condition = threading.Condition()
-        self.waiting = []
+        self.line = []
+        self.running = None
 
-    def join(self, label):
-        ticket = dict(label=label)
+    def join(self, ticket):
         with self.condition:
-            self.waiting.append(ticket)
-            self.condition.notify_all()
-        self.report()
-        return ticket
+            self.line.append(ticket)
+        self.changed()
 
     def leave(self, ticket):
         with self.condition:
-            if ticket in self.waiting:
-                self.waiting.remove(ticket)
-            self.condition.notify_all()
-        self.report()
+            if ticket in self.line:
+                self.line.remove(ticket)
+            if self.running is ticket:
+                self.running = None
+        self.changed()
 
-    def wait(self, ticket, seconds):
-        """Return how many jobs are ahead and the running job's label."""
+    def turn(self, ticket, seconds):
+        """Take the next turn if it is ours; otherwise wait a moment for a change."""
         with self.condition:
-            if self.waiting[0] is not ticket:
+            if self.running is None:
+                # A PC that lost its connection keeps its place but holds nobody up.
+                if next((other for other in self.line if other.connected()), None) is ticket:
+                    self.running, ticket.since = ticket, time.monotonic()
+                    self.line.remove(ticket)
+                    self.line.insert(0, ticket)
+                    started = True
+                else:
+                    started = False
+            else:
+                started = False
+            if not started:
                 self.condition.wait(seconds)
-            index = next(i for i, other in enumerate(self.waiting) if other is ticket)
-            return index, self.waiting[0]['label']
+        if started:
+            self.changed()
+        return started
 
-    def labels(self):
+    def ahead(self, ticket):
+        """How many jobs come first, and the PC of the next or running one."""
         with self.condition:
-            return [ticket['label'] for ticket in self.waiting]
+            if ticket not in self.line:
+                return 0, ''
+            return self.line.index(ticket), self.line[0].pc
 
-    def report(self):
-        emit('queue', jobs=self.labels())
+    def describe(self):
+        now = time.monotonic()
+        with self.condition:
+            return [dict(pc=ticket.pc, stage=ticket.stage, running=ticket is self.running, connected=ticket.connected(),
+                         seconds=round(now - ticket.since), percent=ticket.percent) for ticket in self.line]
+
+    def changed(self):
+        with self.condition:
+            self.condition.notify_all()
+        emit('queue', jobs=self.describe())
+
+
+class Stopped(Exception):
+    pass
+
+
+class Job(Ticket):
+    """One requested stage, its numbered output, and the PC that is reading it."""
+
+    def __init__(self, name, root, value, pc):
+        super().__init__(pc, str(value.get('stage'))[:40])
+        self.name, self.root, self.value = name, root, value
+        self.condition = threading.Condition()
+        self.output, self.size, self.next = deque(), 0, 0
+        self.reader, self.lost = None, time.monotonic()
+        self.reason, self.done = None, False
+
+    def connected(self):
+        return self.reader is not None
+
+    def add(self, item, done=False):
+        if item.get('out', '').startswith('@@MOCAP@@'):
+            self.read_progress(item['out'])
+        with self.condition:
+            line = json.dumps(dict(n=self.next, **item), ensure_ascii=False).encode('utf-8') + b'\n'
+            self.output.append(line)
+            self.next += 1
+            self.size += len(line)
+            while self.size > MAX_OUTPUT and len(self.output) > 1:
+                self.size -= len(self.output.popleft())
+            self.done = self.done or done
+            self.condition.notify_all()
+
+    def read_progress(self, line):
+        try:
+            event = json.loads(line[len('@@MOCAP@@'):])
+            if event.get('type') == 'progress':
+                total = event.get('total') or 0
+                self.percent = min(100, int(100 * event.get('current', 0) / total)) if total > 0 else None
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+    def attach(self, reader):
+        with self.condition:
+            self.reader = reader  # A reader left over from a lost connection ends itself.
+            self.condition.notify_all()
+
+    def detach(self, reader):
+        with self.condition:
+            if self.reader is reader:
+                self.reader, self.lost = None, time.monotonic()
+
+    def read(self, reader, after, seconds):
+        """Lines from number `after`, or none after `seconds`. None: nothing follows."""
+        with self.condition:
+            if after >= self.next and not self.done and self.reader is reader:
+                self.condition.wait(seconds)
+            if self.reader is not reader:
+                return None, after
+            if after >= self.next:
+                return (None if self.done else []), after
+            count = min(self.next - after, len(self.output))
+            return [self.output[i] for i in range(-count, 0)], self.next
+
+    def stop(self, reason):
+        self.reason = self.reason or reason
+
+    def check(self):
+        if self.reason is None and not self.connected() and time.monotonic() - self.lost > GRACE:
+            self.stop('The connection was lost for too long.')
+        if self.reason is not None:
+            raise Stopped()
 
 
 class Backend:
@@ -91,12 +208,14 @@ class Backend:
         self.key = key
         self.queue = JobQueue()
         self.sessions, self.lock = {}, threading.Lock()
-        self.busy = set()
-        self.processes = set()
+        self.jobs, self.cancelled = {}, deque(maxlen=256)
+        self.files = threading.RLock()  # Held while files or jobs of a project change.
+        self.copies = dict(projects=0, size=0)
         self.stopping = False
         self.ready = threading.Event()
         self.facts = {}
         threading.Thread(target=self.prepare, daemon=True).start()
+        threading.Thread(target=self.housekeeping, daemon=True).start()
 
     def prepare(self):
         """Hash the app and any model without a receipt once, before the first job."""
@@ -114,7 +233,7 @@ class Backend:
             raise RemoteError(self.facts['error'])
         # Read again: models can be added, or the app updated, while this runs.
         return {**self.facts, 'code': identity.code(), 'models': identity.models(),
-                'missing': identity.missing_models(), 'jobs': self.queue.labels()}
+                'missing': identity.missing_models(), 'jobs': self.queue.describe()}
 
     # Sessions -----------------------------------------------------------------
 
@@ -159,37 +278,65 @@ class Backend:
 
     def root(self, value):
         name = value.get('project')
-        if not isinstance(name, str) or not PROJECT.fullmatch(name):
+        if not isinstance(name, str) or not copies.PROJECT.fullmatch(name):
             raise RemoteError('Invalid project.')
         return identity.storage() / name
 
     @contextmanager
-    def exclusive(self, root):
-        with self.lock:
-            if root.name in self.busy:
-                raise RemoteError('The worker PC is already processing this project.')
-            self.busy.add(root.name)
-        try:
+    def changing(self, root):
+        """Allow file changes only while no job reads or writes this copy."""
+        with self.files:
+            if any(job.root == root and not job.done for job in self.jobs.values()):
+                raise RemoteError('The worker PC is already processing this project. Try again in a minute.')
             yield
-        finally:
-            with self.lock:
-                self.busy.discard(root.name)
+
+    def remove_copy(self, root):
+        with self.files:
+            # Also keep finished results that a team PC has not collected yet.
+            if any(job.root == root for job in self.jobs.values()) or time.time() - copies.last_used(root) < copies.RECENT:
+                return False
+            return copies.remove(root)
+
+    def clean(self, days=None):
+        removed = copies.clean(self.remove_copy, days)
+        self.copies = copies.usage()
+        return removed
+
+    def housekeeping(self):
+        while True:
+            try:
+                now = time.monotonic()
+                with self.files:
+                    for job in [job for job in self.jobs.values()
+                                if job.done and not job.connected() and now - job.lost > KEEP_RESULT]:
+                        del self.jobs[job.name]
+                self.clean(settings.load()['backend']['keep_days'])
+            except Exception as error:
+                print(f'Backend Mode could not clean up: {error}', file=sys.stderr, flush=True)
+            time.sleep(600)
+
+    def show_queue(self, _value):
+        return dict(name=socket.gethostname(), jobs=self.queue.describe(), copies=self.copies)
 
     def open_project(self, value):
         root = self.root(value)
         root.mkdir(parents=True, exist_ok=True)
-        if shutil.disk_usage(root).free < FREE_SPACE:
+        copies.touch(root)
+        if copies.free() < copies.ROOM:
+            self.clean()
+        if copies.free() < FREE_SPACE:
             raise RemoteError('The worker PC is low on disk space. Free at least 3 GB there.')
         try:
             known = json.loads(root.with_suffix('.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            known = []
-        return dict(root=str(root.resolve()), files=scan(root), known=known)
+            known = None
+        known = known if isinstance(known, dict) else dict(files=[], times='')
+        return dict(root=str(root.resolve()), files=scan(root), known=known['files'], times=known['times'])
 
     def changes(self, value):
         """Remove files the owner deleted, and link files already stored here."""
         root = self.root(value)
-        with self.exclusive(root):
+        with self.changing(root):
             for name in value.get('delete', []):
                 inside(root, name).unlink(missing_ok=True)
             for name, source, stamp in value.get('copy', []):
@@ -197,15 +344,18 @@ class Backend:
         return {}
 
     def commit(self, value):
-        """Remember which files the owner had, to recognise later deletions."""
+        """Remember the owner's files, to recognise later deletions, and the file times in their receipts."""
         from ..storage import atomic_json
         root = self.root(value)
-        names = value.get('files')
+        names, times = value.get('files'), value.get('times')
         if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+            raise RemoteError('Invalid file list.')
+        if not isinstance(times, str) or len(times) > 64:
             raise RemoteError('Invalid file list.')
         for name in names:
             inside(root, name)
-        atomic_json(root.with_suffix('.json'), names)
+        atomic_json(root.with_suffix('.json'), dict(files=names, times=times))
+        copies.touch(root)
         return {}
 
     # Processing ---------------------------------------------------------------
@@ -254,100 +404,133 @@ class Backend:
             environment[name] = item
         return environment
 
-    def run(self, value, label, send):
-        root = self.root(value)
-        with self.exclusive(root):
-            ticket = self.queue.join(label)
-            request = None
-            try:
-                while True:
-                    ahead, running = self.queue.wait(ticket, HEARTBEAT)
-                    if not ahead:
-                        break
-                    send(dict(wait=ahead, running=running))
-                send(dict(start=True))
-                command, request = self.command(root, value)
-                return self.process(command, self.environment(value), send)
-            finally:
-                if request is not None:
-                    from ..queue_groups import remove_request
-                    remove_request(request)
-                self.queue.leave(ticket)
+    def job(self, value, pc):
+        """Find the job a team PC reads again, or start a new one."""
+        name = value.get('job')
+        if not isinstance(name, str) or not JOB.fullmatch(name):
+            raise RemoteError('Invalid job.')
+        with self.files:
+            if name in self.jobs:
+                return self.jobs[name]
+            if value.get('started') or name in self.cancelled:
+                raise RemoteError(GONE)
+            if self.stopping:
+                raise RemoteError('Backend Mode was turned off on the worker PC.')
+            root = self.root(value)
+            with self.changing(root):
+                job = self.jobs[name] = Job(name, root, value, pc)
+        threading.Thread(target=self.work, args=(job,), daemon=True).start()
+        return job
 
-    def process(self, command, environment, send):
+    def work(self, job):
+        request, result, started = None, 'failed', time.monotonic()
+        self.queue.join(job)
+        emit('started', pc=job.pc, stage=job.stage)
+        try:
+            while not self.queue.turn(job, 1):
+                job.check()
+            started = time.monotonic()
+            job.add(dict(start=True))
+            command, request = self.command(job.root, job.value)
+            code = self.process(command, self.environment(job.value), job)
+            result, last = 'finished' if code == 0 else 'failed', dict(exit=code)
+        except Stopped:
+            result, last = 'cancelled', dict(error=job.reason)
+        except Exception as error:
+            last = dict(error=str(error) if isinstance(error, RemoteError) else f'The worker PC could not run this step: {error}')
+        try:
+            if request is not None:
+                from ..queue_groups import remove_request
+                remove_request(request)
+            copies.touch(job.root)
+        except OSError:
+            pass
+        self.queue.leave(job)
+        job.add(last, done=True)
+        emit('ended', pc=job.pc, stage=job.stage, result=result, seconds=round(time.monotonic() - started, 1))
+
+    def cancel(self, value):
+        """Stop one job, or clear what an earlier run of the same project left behind."""
+        name = value.get('job')
+        if name is not None:
+            if not isinstance(name, str) or not JOB.fullmatch(name):
+                raise RemoteError('Invalid job.')
+            with self.files:
+                self.cancelled.append(name)
+                jobs = [self.jobs[name]] if name in self.jobs else []
+        else:
+            root = self.root(value)
+            with self.files:
+                jobs = [job for job in self.jobs.values() if job.root == root and (job.done or not job.connected())]
+        for job in jobs:
+            job.stop('Cancelled.')
+        with self.queue.condition:
+            self.queue.condition.notify_all()
+        limit = time.monotonic() + 15
+        while any(not job.done for job in jobs) and time.monotonic() < limit:
+            time.sleep(.05)
+        with self.files:
+            for job in jobs:
+                if job.done:
+                    self.jobs.pop(job.name, None)
+        return {}
+
+    def process(self, command, environment, job):
         from ..cli_runner import stop_worker
         from ..processing_guard import ProcessingGuard
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        self.processes.add(process)
-        lines = queue.Queue(maxsize=512)
-        stop = threading.Event()
-
-        def put(item):
-            while not stop.is_set():
-                try:
-                    return lines.put(item, timeout=.5)
-                except queue.Full:
-                    pass
+        guard, readers, shown = None, [], None
 
         def read(stream, name):
             try:
                 # tqdm redraws with carriage returns; universal newlines split them.
                 for line in stream:
-                    put({name: line.rstrip('\n')[:MAX_JSON // 8]})
-            finally:
-                put(None)
-        readers = [threading.Thread(target=read, args=item, daemon=True)
-                   for item in ((process.stdout, 'out'), (process.stderr, 'err'))]
-        for reader in readers:
-            reader.start()
+                    job.add({name: line.rstrip('\n')[:MAX_JSON // 8]})
+                    if guard is not None:
+                        guard.output()
+            except (OSError, ValueError):
+                pass  # Closed after the process was stopped.
         try:
+            for item in ((process.stdout, 'out'), (process.stderr, 'err')):
+                readers.append(threading.Thread(target=read, args=item, daemon=True))
+                readers[-1].start()
             try:
                 guard = ProcessingGuard(process.pid, resource_safety=environment.get('RGB_MOCAP_RESOURCE_SAFETY') != '0')
             except Exception:
-                guard = None
-            remaining, check, beat = len(readers), 0., time.monotonic()
-            while remaining:
-                now = time.monotonic()
-                if guard is not None and now >= check:
-                    message, check = guard.check(), now + .5
-                    if message:
-                        raise RemoteError(message)
-                try:
-                    item = lines.get(timeout=.5)
-                except queue.Empty:
-                    if now - beat >= HEARTBEAT:
-                        send(dict(beat=True))
-                        beat = now
-                    continue
-                if item is None:
-                    remaining -= 1
-                    continue
-                if guard is not None:
-                    guard.output()
-                send(item)
-                beat = now
-            return process.wait(timeout=30)
-        finally:
-            # Reached on completion, and when the other PC cancels or disconnects.
-            stop.set()
-            stop_worker(process)
-            self.processes.discard(process)
-            for stream in (process.stdout, process.stderr):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-
-    def hold(self, label, connection, send):
-        """Keep this PC's own job in the line until its launcher disconnects."""
-        ticket = self.queue.join(label)
-        try:
+                pass
             while True:
-                ahead, running = self.queue.wait(ticket, HEARTBEAT)
-                if not ahead:
+                job.check()
+                message = guard.check() if guard is not None else None
+                if message:
+                    raise RemoteError(message)
+                if job.percent != shown:
+                    shown = job.percent
+                    self.queue.changed()
+                try:
+                    code = process.wait(timeout=.5)
                     break
+                except subprocess.TimeoutExpired:
+                    pass
+            for reader in readers:
+                reader.join(timeout=30)
+            return code
+        finally:
+            stop_worker(process)
+            for reader in readers:
+                reader.join(timeout=5)
+            for stream, reader in zip((process.stdout, process.stderr), readers):
+                if not reader.is_alive():
+                    stream.close()
+
+    def hold(self, connection, send):
+        """Keep this PC's own job in the line until its launcher disconnects."""
+        ticket = Ticket('This PC')
+        self.queue.join(ticket)
+        try:
+            while not self.queue.turn(ticket, HEARTBEAT):
+                ahead, running = self.queue.ahead(ticket)
                 send(dict(wait=ahead, running=running))
             send(dict(start=True))
             connection.settimeout(None)
@@ -359,10 +542,15 @@ class Backend:
             self.queue.leave(ticket)
 
     def shutdown(self):
-        from ..cli_runner import stop_worker
         self.stopping = True
-        for process in list(self.processes):
-            stop_worker(process)
+        jobs = [job for job in list(self.jobs.values()) if not job.done]
+        for job in jobs:
+            job.stop('Backend Mode was turned off on the worker PC. Run the step again to continue.')
+        limit = time.monotonic() + 3
+        while any(not job.done for job in jobs) and time.monotonic() < limit:
+            time.sleep(.05)
+        if jobs:
+            time.sleep(.3)  # Let the team PCs read the message.
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -371,6 +559,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ''
     timeout = 60
     backend = None
+    unread = 0
 
     def log_message(self, *_):
         pass
@@ -411,6 +600,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RemoteError('Invalid request.')
                 return self.answer(backend.open_session(self.body()))
             session, meta = backend.authorize(self.headers, self.path)
+            self.unread = 0
             if self.path == '/put':
                 return self.receive(meta)
             value = self.body()
@@ -419,8 +609,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.stream(value, session)
             if self.path in ('/get', '/asset'):
                 return self.deliver(value)
-            actions = {'/info': lambda _: backend.info(), '/open': backend.open_project,
-                       '/changes': backend.changes, '/commit': backend.commit}
+            actions = {'/info': lambda _: backend.info(), '/open': backend.open_project, '/cancel': backend.cancel,
+                       '/changes': backend.changes, '/commit': backend.commit, '/queue': backend.show_queue}
+            if ipaddress.ip_address(self.client_address[0]).is_loopback:
+                actions['/clean'] = lambda _: dict(removed=backend.clean(0), copies=backend.copies)
             if self.path not in actions:
                 raise RemoteError('Unknown request.')
             self.answer(actions[self.path](value))
@@ -430,36 +622,47 @@ class Handler(BaseHTTPRequestHandler):
                 return
             message = str(error) if isinstance(error, RemoteError) else f'The worker PC could not finish the request: {error}'
             try:
+                # The other PC reads this answer only after sending its whole file.
+                while self.unread:
+                    data = self.rfile.read(min(self.unread, CHUNK))
+                    if not data:
+                        return
+                    self.unread -= len(data)
                 self.answer(dict(error=message), 400)
             except OSError:
                 pass
 
     def receive(self, meta):
         """Store one uploaded file, only after its whole content was verified."""
+        length = self.unread = self.length(MAX_FILE)
         root = self.backend.root(meta)
         path, stamp = inside(root, meta.get('name')), [int(v) for v in meta['stamp']]
-        length = self.length(MAX_FILE)
         if length != stamp[0]:
             raise RemoteError('A project file changed while it was sent. Try again.')
         if shutil.disk_usage(HOME).free < length + FREE_SPACE // 3:
-            raise RemoteError('The worker PC is low on disk space.')
-        with self.backend.exclusive(root):
+            self.backend.clean()
+            if shutil.disk_usage(HOME).free < length + FREE_SPACE // 3:
+                raise RemoteError('The worker PC is low on disk space.')
+        copies.touch(root)
+        with self.backend.changing(root):
             temporary = temporary_for(path)
-            digest = hashlib.sha256()
-            try:
-                with temporary.open('wb') as stream:
-                    while length:
-                        data = self.rfile.read(min(length, CHUNK))
-                        if not data:
-                            raise ConnectionError('The upload stopped.')
-                        digest.update(data)
-                        stream.write(data)
-                        length -= len(data)
-                if digest.hexdigest() != self.headers.get('X-Mocap-Body'):
-                    raise RemoteError('A project file was damaged on the way. Try again.')
+        digest = hashlib.sha256()
+        try:
+            with temporary.open('wb') as stream:
+                while self.unread:
+                    data = self.rfile.read(min(self.unread, CHUNK))
+                    if not data:
+                        raise ConnectionError('The upload stopped.')
+                    self.unread -= len(data)
+                    digest.update(data)
+                    stream.write(data)
+            if digest.hexdigest() != self.headers.get('X-Mocap-Body'):
+                raise RemoteError('A project file was damaged on the way. Try again.')
+            with self.backend.changing(root):
                 publish(temporary, path, stamp)
-            finally:
-                temporary.unlink(missing_ok=True)
+            copies.touch(root)
+        finally:
+            temporary.unlink(missing_ok=True)
         self.answer({})
 
     def deliver(self, value):
@@ -479,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(stream, self.wfile, CHUNK)
 
     def stream(self, value, session):
-        """Newline-separated JSON until the job ends; closing the socket cancels it."""
+        """Newline-separated JSON until the job ends. The job outlives this socket."""
         self.close_connection = True
         self.send_response(200)
         self.send_header('Content-Type', 'application/x-ndjson')
@@ -487,28 +690,36 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         def send(item):
-            if self.backend.stopping:
-                raise RemoteError('Backend Mode was turned off on the worker PC.')
             self.wfile.write(json.dumps(item, ensure_ascii=False).encode('utf-8') + b'\n')
+        queue = self.backend.queue
         if self.path == '/hold':
-            if not ipaddress.ip_address(self.client_address[0]).is_loopback:
-                return
-            return self.backend.hold('This PC', self.connection, send)
-        label = session['label'] + ' · ' + str(value.get('stage'))[:40]
-        started = time.monotonic()
-        emit('started', label=label)
-        result = 'stopped'
+            if ipaddress.ip_address(self.client_address[0]).is_loopback:
+                self.backend.hold(self.connection, send)
+            return
         try:
-            code = self.backend.run(value, label, send)
-            result = 'finished' if code == 0 else 'failed'
-            send(dict(exit=code))
-        except (ConnectionError, socket.timeout):
-            result = 'cancelled'
-        except Exception as error:
-            result = 'failed'
-            send(dict(error=str(error) if isinstance(error, RemoteError) else f'The worker PC could not run this step: {error}'))
+            after = max(0, int(value.get('after') or 0))
+            job = self.backend.job(value, session['label'])
+        except (RemoteError, ValueError, TypeError) as error:
+            return send(dict(error=str(error)))
+        reader, seconds = object(), 0
+        job.attach(reader)
+        queue.changed()
+        try:
+            while True:
+                lines, after = job.read(reader, after, seconds)
+                if lines is None:
+                    return
+                for line in lines:
+                    self.wfile.write(line)
+                if not lines:
+                    waiting = queue.running is not job and not job.done
+                    ahead, running = queue.ahead(job) if waiting else (0, '')
+                    send(dict(wait=ahead, running=running) if ahead else dict(beat=True))
+                seconds = HEARTBEAT
         finally:
-            emit('ended', label=label, result=result, seconds=round(time.monotonic() - started, 1))
+            job.detach(reader)
+            if not job.done:
+                queue.changed()
 
 
 class Server(ThreadingHTTPServer):
@@ -536,6 +747,30 @@ def local_addresses():
     return found
 
 
+def end_children_with_this_process():
+    """If this process is killed, Windows also ends its running job.
+
+    Otherwise the job would go on alone and write beside the next one.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64), ('flags', wintypes.DWORD),
+                    ('minimum', ctypes.c_size_t), ('maximum', ctypes.c_size_t), ('active', wintypes.DWORD),
+                    ('affinity', ctypes.c_size_t), ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD),
+                    ('io', ctypes.c_uint64 * 6), ('memory', ctypes.c_size_t * 4)]
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+    kernel.AssignProcessToJobObject.argtypes = wintypes.HANDLE, wintypes.HANDLE
+    group = kernel.CreateJobObjectW(None, None)  # Stays open until this process ends.
+    limits = Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (group and kernel.SetInformationJobObject(group, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            and kernel.AssignProcessToJobObject(group, kernel.GetCurrentProcess())):
+        print('Backend Mode cannot link its jobs to this process.', file=sys.stderr, flush=True)
+
+
 def main():
     value = settings.load()['backend']
     if len(value['key']) < settings.MIN_KEY:
@@ -559,6 +794,7 @@ def main():
     threading.Thread(target=owner_closed, daemon=True).start()
     if os.name == 'nt':
         import ctypes
+        end_children_with_this_process()
         # Stay awake for team PCs: ES_CONTINUOUS | ES_SYSTEM_REQUIRED. Ends with this process.
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
     server.serve_forever()

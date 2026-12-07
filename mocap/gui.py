@@ -2097,6 +2097,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
                 helper.start("taskkill.exe", ["/PID", str(worker.processId()), "/T", "/F"])
             else:
                 worker.kill()
+        self.remote.cancel_job()
         self.status.setText("Cancelled. Completed stages will be reused next time.")
 
     def refresh_results(self):
@@ -2464,6 +2465,6 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         if self.workspace_root is not None:
             try:self.remember_workspace_model()
             except (OSError,ValueError) as error:self.log.append('Could not save project view: '+str(error))
-        self.remote.stop()
+        self.remote.close()
         self.shutdown_preview()
         event.accept()

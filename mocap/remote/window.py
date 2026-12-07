@@ -1,5 +1,6 @@
 """Remote and Backend Mode in the main window: settings, status and job routing."""
 import json
+import secrets
 import socket
 import sys
 import threading
@@ -48,9 +49,10 @@ class RemoteController(QObject):
         self.value = settings.load()
         self.process = None
         self.state, self.message, self.addresses, self.jobs = 'off', '', [], []
+        self.job, self.cancelling, self.queue_window = None, None, None
         self.button = QPushButton()
         self.button.setFlat(True)
-        self.button.clicked.connect(self.open_settings)
+        self.button.clicked.connect(self.open_queue)
         self.changed.connect(self.refresh)
         self.refresh()
 
@@ -71,15 +73,33 @@ class RemoteController(QObject):
 
     def command(self, stage, arguments):
         """Return the process to start, and whether another PC does the work."""
+        self.job = None
         if self.remote and stage in settings.WORKER_STAGES:
             from ..motion_tools import require_supported_project
             project = Path(arguments[arguments.index('--project') + 1])
             if self.uses_worker(require_supported_project(project).key, stage):
-                return boot('relay', stage, *arguments), True
+                self.job = (settings.current_worker(self.value), secrets.token_hex(16))
+                return boot('relay', self.job[1], stage, *arguments), True
         command = worker_command(stage, *arguments)
         if self.state == 'listening' and stage not in UNQUEUED:
             return boot('hold', *command), False
         return command, False
+
+    def cancel_job(self):
+        """Tell the worker PC too: it keeps a job running while a connection is lost."""
+        if self.job is None or self.job[0] is None:
+            return
+        job, self.job = self.job, None
+
+        def work():
+            from .protocol import RemoteError
+            from .relay import cancel
+            try:
+                cancel(*job)
+            except (RemoteError, OSError, ValueError, KeyError):
+                pass  # Unreachable. The worker PC stops the job by itself later.
+        self.cancelling = threading.Thread(target=work, daemon=True)
+        self.cancelling.start()
 
     # Backend process ------------------------------------------------------------
 
@@ -102,13 +122,20 @@ class RemoteController(QObject):
         process.start(command[0], command[1:])
         self.changed.emit()
 
+    def close(self):
+        if self.queue_window is not None:
+            self.queue_window.close()
+        if self.cancelling is not None:
+            self.cancelling.join(3)
+        self.stop()
+
     def stop(self):
         process, self.process = self.process, None
         self.state, self.message, self.jobs = 'off', '', []
         if process is not None:
             # The server ends its jobs and itself when this pipe closes.
             process.closeWriteChannel()
-            if not process.waitForFinished(5000):
+            if not process.waitForFinished(8000):
                 process.kill()
                 process.waitForFinished(1000)
             process.deleteLater()
@@ -143,9 +170,9 @@ class RemoteController(QObject):
             elif state == 'queue':
                 self.jobs = event['jobs']
             elif state == 'started':
-                self.log(f"Backend Mode: {event['label']} requested.")
+                self.log(f"Backend Mode: {self.describe(event)} requested.")
             elif state == 'ended':
-                self.log(f"Backend Mode: {event['label']} {event['result']} after {event['seconds']} s.")
+                self.log(f"Backend Mode: {self.describe(event)} {event['result']} after {event['seconds']} s.")
         self.changed.emit()
 
     def ended(self, process):
@@ -161,15 +188,20 @@ class RemoteController(QObject):
         self.changed.emit()
 
     def team_jobs(self):
-        return [job for job in self.jobs if job != 'This PC']
+        return [job for job in self.jobs if job['pc'] != 'This PC']
 
-    def confirm_close(self):
-        """Ask before closing the app ends work for other people."""
+    @staticmethod
+    def describe(job):
+        from ..gui import STAGES
+        return job['pc'] + (': ' + STAGES.get(job['stage'], job['stage']) if job['stage'] else '')
+
+    def confirm_close(self, question='Close RGB MoCap and stop this work?'):
+        """Ask before closing or changing the mode ends work for other people."""
         jobs = self.team_jobs()
         if not jobs:
             return True
-        answer = QMessageBox.question(self.window, 'Backend Mode', 'Team PCs are using this PC:\n\n' + '\n'.join(jobs[:8])
-                                      + '\n\nClose RGB MoCap and stop this work?')
+        answer = QMessageBox.question(self.window, 'Backend Mode', 'Team PCs are using this PC:\n\n' + '\n'.join(map(self.describe, jobs[:8]))
+                                      + '\n\n' + question)
         return answer == QMessageBox.Yes
 
     # Settings ---------------------------------------------------------------------
@@ -179,20 +211,33 @@ class RemoteController(QObject):
         self.button.setVisible(mode != settings.OFF)
         if mode == settings.REMOTE:
             self.button.setText('Remote: ' + (self.worker_label() or 'choose a worker PC'))
-            self.button.setToolTip('ExMR runs on this worker PC. Click to change it.')
+            self.button.setToolTip('ExMR runs on this worker PC. Click to see its queue.')
         elif mode == settings.BACKEND:
             text = {'listening': 'ready', 'starting': 'starting', 'failed': 'not running'}.get(self.state, 'off')
             jobs = len(self.jobs)
             self.button.setText('Backend: ' + (f"{jobs} job{'s' if jobs != 1 else ''}" if jobs else text))
-            self.button.setToolTip('\n'.join(self.jobs) or self.message or 'Team PCs can use this PC for ExMR. Click for the address and key.')
+            self.button.setToolTip('\n'.join(map(self.describe, self.jobs)) or self.message
+                                   or 'Team PCs can use this PC for ExMR. Click to see the queue.')
 
     def apply(self, value):
-        old, self.value = self.value, settings.save(value)
-        if self.process is not None and (self.value['mode'] != settings.BACKEND or self.value['backend'] != old['backend']):
+        access = lambda item: (item['mode'], item['backend']['port'], item['backend']['key'])
+        restart = self.process is not None and access(settings.normalize(value)) != access(self.value)
+        if restart and not self.confirm_close('Change the mode and stop this work?'):
+            return
+        self.value = settings.save(value)
+        if restart:
             self.stop()
         self.start()
         self.changed.emit()
         self.window.update_readiness()
+
+    def open_queue(self):
+        from .queue_window import QueueWindow
+        if self.queue_window is None:
+            self.queue_window = QueueWindow(self.window, self)
+        self.queue_window.show()
+        self.queue_window.raise_()
+        self.queue_window.activateWindow()
 
     def open_settings(self):
         if self.window.busy:
@@ -310,6 +355,13 @@ class RemoteDialog(QDialog):
         form.addRow('Key', row)
         self.backend_port = self.port_box(self.value['backend']['port'])
         form.addRow('Port', self.backend_port)
+        self.keep_days = QSpinBox()
+        self.keep_days.setRange(1, 365)
+        self.keep_days.setSuffix(' days')
+        self.keep_days.setValue(self.value['backend']['keep_days'])
+        self.keep_days.setToolTip('Remove temporary project copies on this PC after this time without use. '
+                                  'Team PCs keep their projects. When this drive is nearly full, the oldest copies go earlier.')
+        form.addRow('Keep copies for', self.keep_days)
         note = QLabel('If Windows Firewall asks, allow Python on private networks. Share the key only with your team: '
                       'it lets a PC run processing here.')
         note.setWordWrap(True)
@@ -413,7 +465,7 @@ class RemoteDialog(QDialog):
                 key = settings.clean_key(self.backend_key.text())
                 if len(key) < settings.MIN_KEY:
                     raise ValueError(f'Use a key with at least {settings.MIN_KEY} characters, or press New Key.')
-                value['backend'] = dict(port=self.backend_port.value(), key=key)
+                value['backend'] = dict(port=self.backend_port.value(), key=key, keep_days=self.keep_days.value())
         except ValueError as error:
             QMessageBox.warning(self, TITLE, str(error))
             return

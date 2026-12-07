@@ -29,7 +29,11 @@ See the [manual camera guide](USER_GUIDE.md#adjust-the-camera-and-motion-togethe
 
 `mocap/remote` runs ExMR stages on another PC; see [the user guide](REMOTE_MODE.md).
 `relay.py` replaces one local worker process and keeps its arguments, events and
-exit code. `server.py` runs the ordinary worker command, one job at a time.
+exit code. `server.py` runs the ordinary worker command, one job at a time. A job
+belongs to the server, not to a connection: the relay reads its numbered output
+and may reconnect, so every file request must be safe to repeat, and Cancel is
+its own request. `copies.py` removes unused copies. A missing copy must never
+look like files deleted on purpose, because `fetch` would delete the originals.
 Keep modified times exact in both directions: result receipts depend on them.
 Receipts also record the times of app code and models. `files.Stamps` exchanges
 those pairs only for files with the same SHA-256, without changing a receipt's

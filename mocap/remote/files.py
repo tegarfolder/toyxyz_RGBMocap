@@ -131,6 +131,11 @@ class Stamps:
             return match[0] if value is None else match[1] + match[2] + str(value[1]).encode()
         return self.PAIR.sub(change, data)
 
+    def name(self):
+        """Changes when a file that receipts mention gets another time on the worker."""
+        import hashlib
+        return hashlib.sha256(repr(sorted(self.out.items())).encode()).hexdigest()
+
     def to_worker(self, data):
         return self._apply(data, self.out)
 
