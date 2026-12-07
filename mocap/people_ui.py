@@ -166,6 +166,7 @@ class MovieFooter(QWidget):
             for row, group in zip(self.rows, groups):
                 for control in group:
                     row.insertWidget(row.count() - 1, control)
+        self.column.invalidate()  # moving controls between rows leaves the column's cached height stale
         self.setFixedHeight(self.column.sizeHint().height())
 
 

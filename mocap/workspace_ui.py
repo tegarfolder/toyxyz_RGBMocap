@@ -185,6 +185,10 @@ def build_workspace(w):
     w.video_view.metadata_ready.connect(w.video_ready)
     w.video_view.decode_error.connect(w.video_failed)
     video_panel, video_header = editor("Movie Clip", w.build_people_editor(w.video_view))
+    w.webcam_button = QPushButton("Webcam")
+    w.webcam_button.setToolTip(tooltip_text('Record a clip from a webcam, then create motion from it like an opened video.'))
+    w.webcam_button.clicked.connect(lambda: w.record_webcam())
+    video_header.insertWidget(1, w.webcam_button)
     w.fps_label = QLabel("No clip loaded")
     w.fps_label.setObjectName("muted")
     w.fps_label.setMinimumWidth(0)
@@ -848,6 +852,7 @@ def build_workspace(w):
     w.open_actions = [file_menu.addAction("Open Video...", w.choose_video), file_menu.addAction("Record from Webcam...", w.record_webcam), file_menu.addAction("Recording Takes...", w.open_recording_takes), file_menu.addAction("Open Project...", w.choose_project)]
     w.recent_projects_menu = file_menu.addMenu("Open Recent Projects")
     w.open_actions.append(w.recent_projects_menu.menuAction())
+    w.open_actions.append(w.webcam_button)  # disabled with the menu items while a job runs
     w.recent_projects_menu.setToolTipsVisible(True)
 
     def refresh_recent_projects():

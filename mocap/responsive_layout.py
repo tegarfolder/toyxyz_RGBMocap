@@ -2,18 +2,20 @@
 
 The workspace is three splitters: sidebar | workspace, Movie Clip | 3D Viewport, and editors /
 Timeline. A panel can only shrink to its widest toolbar, so editor toolbars use FlowLayout: they look
-like ordinary toolbars when they fit and wrap onto more rows when the panel is narrow.
+like ordinary toolbars when they fit and wrap onto more rows when the panel is narrow. PanelFitter
+keeps those rows visible: in a short window the Timeline scrolls instead of covering the editors.
 Installation-local layout only (config/local.json); never project data.
 """
-from PySide6.QtCore import QRect, QSize, Qt, QTimer
-from PySide6.QtWidgets import QLayout, QSizePolicy, QWidget
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, QSize, Qt, QTimer
+from PySide6.QtWidgets import QFrame, QLayout, QScrollArea, QSizePolicy, QWidget
 
 from .theme import ui_px
 
 LAYOUT_KEY = 'workspace_layout'
 DEFAULT_SIZES = {'main': [1120, 260], 'workspace': [650, 150], 'editors': [460, 650]}
 WINDOW_MINIMUM = (760, 500)
-VIEW_MINIMUM = (160, 120)
+VIEW_MINIMUM = (230, 90)
+TIMELINE_MINIMUM = 72  # ruler and the first tracks; the rest scrolls
 
 
 class FlowLayout(QLayout):
@@ -150,6 +152,95 @@ def make_wrapping(bar):
     return flow
 
 
+def height_needed(panel, width=None):
+    """Smallest height that shows every toolbar row of a panel at this width (default: its current width)."""
+    return panel.layout().totalMinimumHeightForWidth(panel.width() if width is None else width) \
+        if panel.layout().hasHeightForWidth() else panel.layout().totalMinimumSize().height()
+
+
+class PanelFitter(QObject):
+    """Keep panel and window minimums in step with how the toolbars currently wrap.
+
+    Qt's splitters ignore height-for-width, so wrapped rows would be cut off. The editors always keep the
+    height they need. The Timeline keeps all its tracks while there is room and scrolls when there is not.
+    """
+
+    def __init__(self, w, workspace, editors, timeline_panel, timeline, views):
+        super().__init__(w)
+        self.w, self.workspace, self.editors = w, workspace, editors
+        self.timeline_panel, self.timeline, self.views = timeline_panel, timeline, views
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # arrow keys stay with the timeline
+        timeline_panel.layout().replaceWidget(timeline, self.scroll)
+        timeline_panel.layout().setStretchFactor(self.scroll, 1)
+        self.scroll.setWidget(timeline)
+        timeline.show()
+        self._pending = False
+        panels = [editors.widget(i) for i in range(editors.count())]
+        for watched in (w.centralWidget(), workspace, editors, *panels, timeline_panel, timeline):
+            watched.installEventFilter(self)
+        self.fit_later()
+
+    def fit_later(self):
+        # A posted event, not a timer: the panels settle in the same pass as the change that moved them.
+        if not self._pending:
+            self._pending = True
+            QCoreApplication.postEvent(self, QEvent(QEvent.Type.User))
+
+    def event(self, event):
+        if event.type() == QEvent.Type.User:
+            self._pending = False
+            self.fit()
+            return True
+        return super().event(event)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self.fit_later()
+        return False
+
+    @staticmethod
+    def _set(widget, height):
+        if widget.minimumHeight() != height:
+            widget.setMinimumHeight(height)
+
+    def fit(self):
+        self._set(self.scroll, ui_px(TIMELINE_MINIMUM))
+        view_minimum = QSize(*(ui_px(value) for value in VIEW_MINIMUM))  # follows the UI scale setting
+        for view in self.views:
+            if view.minimumSize() != view_minimum:
+                view.setMinimumSize(view_minimum)
+        panels = [self.editors.widget(i) for i in range(self.editors.count())]
+        editors = max(height_needed(panel) for panel in panels)
+        # The window must also fit the editors at their narrowest, so dragging a divider never cuts rows off.
+        narrowest = max(height_needed(panel, max(panel.minimumWidth(), panel.minimumSizeHint().width())) for panel in panels)
+        compact = height_needed(self.timeline_panel)
+        full = compact - self.scroll.minimumHeight() + max(self.scroll.minimumHeight(), self.timeline.minimumHeight())
+        room = self.workspace.height() - self.workspace.handleWidth() - editors
+        before = self.editors.minimumHeight(), self.timeline_panel.minimumHeight()
+        self._set(self.editors, editors)
+        self._set(self.timeline_panel, max(compact, min(full, room)))
+        if before != (self.editors.minimumHeight(), self.timeline_panel.minimumHeight()):
+            self.workspace.refresh()  # share the height again now, not one layout pass later
+        central, main = self.w.centralWidget(), self.workspace.parentWidget()
+        layout, margins = central.layout(), central.layout().contentsMargins()
+        rows = [layout.itemAt(i) for i in range(layout.count()) if not layout.itemAt(i).isEmpty()]
+        # Title row, progress bar, status row, console when open, and the menu bar.
+        around = (sum(row.minimumSize().height() for row in rows if row.widget() is not main)
+                  + layout.spacing() * (len(rows) - 1) + margins.top() + margins.bottom()
+                  + self.w.menuBar().sizeHint().height())
+        width = main.minimumSizeHint().width() + margins.left() + margins.right()
+        screen = self.w.screen().availableGeometry()
+        minimum = QSize(min(screen.width(), max(WINDOW_MINIMUM[0], width)),
+                        min(screen.height() - ui_px(40), max(WINDOW_MINIMUM[1],
+                            around + max(editors, narrowest) + self.workspace.handleWidth() + compact)))
+        if self.w.minimumSize() != minimum:
+            self.w.setMinimumSize(minimum)
+
+
 def saved_sizes():
     from .local_choices import saved
     value = saved(LAYOUT_KEY)
@@ -176,8 +267,6 @@ def make_resizable(w, splitters, bars, views):
     """Apply the responsive layout to the built workspace and restore the remembered panel sizes."""
     for bar in bars:
         make_wrapping(bar)
-    for view in views:
-        view.setMinimumSize(*VIEW_MINIMUM)
     w.setMinimumSize(*WINDOW_MINIMUM)
     for splitter in splitters.values():
         splitter.setHandleWidth(ui_px(6))
@@ -193,6 +282,7 @@ def make_resizable(w, splitters, bars, views):
         apply_sizes(splitters, DEFAULT_SIZES)
         remember_sizes(splitters)
     w.workspace_splitters = splitters
+    w.panel_fitter = PanelFitter(w, splitters['workspace'], splitters['editors'], w.timeline_panel, w.slider, views)
     w.reset_panel_layout = reset
     # After the window has its final size, so proportions restore correctly.
     QTimer.singleShot(0, lambda: apply_sizes(splitters, saved_sizes()))
