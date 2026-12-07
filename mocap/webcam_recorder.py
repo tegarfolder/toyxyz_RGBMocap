@@ -85,6 +85,18 @@ def assess_framing(boxes, width, height, brightness):
     return True, 'Full body in frame ✓', box
 
 
+def framing_unavailable():
+    """Why this PC cannot run the full-body check, or None. Recording never needs it."""
+    from importlib.util import find_spec
+    from .models import BY_KEY, ready
+    if find_spec('torch') is None:
+        return 'This PC has no AI runtime. Recording works without this check.'
+    if not ready(BY_KEY['yolo']):
+        return (f"Needs {BY_KEY['yolo'].name} on this PC. Add it in Model Manager to use the check. "
+                'Recording works without it.')
+    return None
+
+
 class FramingChecker(QObject):
     """Client of the framing worker process (mocap/framing_worker.py); one frame in flight at a time.
 
@@ -420,6 +432,14 @@ class WebcamRecorderDialog(QDialog):
 
         self.refresh_cameras()
         self._kept = restore(self._remembered(), CHOICES)
+        reason = framing_unavailable()
+        if reason:
+            # Optional: record without it, and keep the choice for when the detector is here.
+            self._kept['framing'] = (self.check_framing.isChecked(), False)
+            self.check_framing.setChecked(False)
+            self.check_framing.setEnabled(False)
+            self.check_framing.setText('Check full body in frame (not available on this PC)')
+            self.check_framing.setToolTip(reason)
         remembered_name = saved(TAKE_NAME)
         if isinstance(remembered_name, str):
             self.take_name.setText(safe_name(remembered_name))

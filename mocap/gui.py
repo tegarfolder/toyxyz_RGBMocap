@@ -608,6 +608,8 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         self.resize(min(ui_px(1440), max(self.minimumWidth(), available.width() - 16)),
                     min(ui_px(880), max(self.minimumHeight(), available.height() - 40)))
         self.video_path = None
+        from .remote.window import RemoteController
+        self.remote = RemoteController(self)
         self.init_mamma()
         self.project = None
         self.workspace_root=None
@@ -727,10 +729,16 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             required = set(required_keys(self.prompthmr_options()))
         if tool.key=='vidihand2' and self.first_person_camera.currentData()=='automatic':
             required.update(STAGE_REQUIREMENTS['flow_camera'])
-        unavailable = [BY_KEY[key] for key in sorted(required) if not ready(BY_KEY[key])]
+        on_worker = self.remote.uses_worker(tool.key, 'exmr')
+        unavailable = [] if on_worker else [BY_KEY[key] for key in sorted(required) if not ready(BY_KEY[key])]
         count = len(required) - len(unavailable)
         scope = "managed files" if tool.key == "vidihand2" else "required files"
         text = f"{tool.label} {scope} ready: {count}/{len(required)}"
+        if on_worker:
+            place = self.remote.worker_label()
+            text = f"{tool.label} runs on the worker PC {place}. No models are needed here." if place else "Choose the worker PC in File > Remote and Backend Mode."
+        elif self.remote.remote:
+            text += "\nRemote Mode supports ExMR for now. This model runs on this PC."
         if unavailable:
             if tool.key == "vidihand2":
                 if any(model.key == 'flow_vggt' for model in unavailable):
@@ -1420,7 +1428,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
                 return
         if not self.ready_for_interpolation(interpolation):
             return
-        unavailable = [model for stage in stages for model in ([] if self.model_choice.currentData()=='flowhmr' and stage=='flow_camera' and self.flow_sampling.currentData()==-1 else missing('flow_export' if self.model_choice.currentData()=='flowhmr' and stage in ('correct','export') else stage))]
+        unavailable = [model for stage in stages for model in ([] if self.remote.uses_worker(self.model_choice.currentData(),stage) or self.model_choice.currentData()=='flowhmr' and stage=='flow_camera' and self.flow_sampling.currentData()==-1 else missing('flow_export' if self.model_choice.currentData()=='flowhmr' and stage in ('correct','export') else stage))]
         if 'sam31_people' not in stages and self.model_choice.currentData()=='flowhmr' and self.flow_hamer.isChecked():
             from .flow_hamer import MODEL_KEYS
             from .models import BY_KEY
@@ -1798,6 +1806,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             self._batch_has_motion = True
         if stage.startswith(('mamma_','prompthmr_')) or stage in ('flow_batch','exmr_batch','gvhmr_batch','gemx_reconstruct'):self._batch_has_motion=True
         self.current_stage = stage
+        self._job_on_worker = False
         self._batch_inner_stage=stage
         self.job_project = Path(arguments[arguments.index('--project')+1]) if '--project' in arguments else None
         if stage=='track':self.begin_single_tracking(self.job_project)
@@ -1833,7 +1842,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             if stage in ("vidihand_track","vidihand_refit"):
                 command = self.first_person_command(self.job_project,refit=stage=="vidihand_refit")
             else:
-                command = worker_command(stage, *arguments)
+                command, self._job_on_worker = self.remote.command(stage, arguments)
         except (OSError, ValueError, RuntimeError) as error:
             self.failed=True
             self.log.append(str(error))
@@ -1866,7 +1875,8 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
     def start_processing_guard(self):
         from .processing_guard import ProcessingGuard
         try:
-            self.processing_guard = ProcessingGuard(self.process.processId(),resource_safety=self._job_resource_safety)
+            # A worker PC watches its own memory; sending files needs none here.
+            self.processing_guard = ProcessingGuard(self.process.processId(),resource_safety=self._job_resource_safety and not self._job_on_worker)
             self.guard_timer.start()
         except Exception as error:
             self.log.append('Resource monitor unavailable: ' + str(error))
@@ -2435,6 +2445,9 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             self._preview_export.cancel(close_window=True)
             event.ignore()
             return
+        if not self.remote.confirm_close():
+            event.ignore()
+            return
         if self.busy and self.process:
             answer = QMessageBox.question(self, "Processing", "Cancel the current job and close the application?")
             if answer != QMessageBox.Yes:
@@ -2451,5 +2464,6 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         if self.workspace_root is not None:
             try:self.remember_workspace_model()
             except (OSError,ValueError) as error:self.log.append('Could not save project view: '+str(error))
+        self.remote.stop()
         self.shutdown_preview()
         event.accept()

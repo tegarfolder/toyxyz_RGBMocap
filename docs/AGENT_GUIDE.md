@@ -25,6 +25,18 @@ adjustments remain valid when Prepare Preview replaces derived joints or meshes.
 Tie placement validity to the saved camera reference and its reconstruction.
 See the [manual camera guide](USER_GUIDE.md#adjust-the-camera-and-motion-together).
 
+## Remote and Backend Mode
+
+`mocap/remote` runs ExMR stages on another PC; see [the user guide](REMOTE_MODE.md).
+`relay.py` replaces one local worker process and keeps its arguments, events and
+exit code. `server.py` runs the ordinary worker command, one job at a time.
+Keep modified times exact in both directions: result receipts depend on them.
+Receipts also record the times of app code and models. `files.Stamps` exchanges
+those pairs only for files with the same SHA-256, without changing a receipt's
+size or time. Never put a worker address or key in a project. Accept only listed
+stages, options and names inside the job folder. When a new receipt hashes file
+times into a digest, as `scene_floor.py` does, convert it in `relay.py` too.
+
 ## Start and update
 
 Use the Windows commands on `main`. For platform-specific setup and current

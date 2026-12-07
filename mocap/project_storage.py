@@ -38,6 +38,17 @@ def source_video(project, state=None):
 
 def resolve_reference(project, name):
     """Rebase only recorded project-internal paths, never model installations."""
+    path = _rebase(project, name)
+    # The body surface is the one shared file a worker PC sends along. Its name
+    # identifies the exact body model, and callers still compare its stamp.
+    if path.name.startswith('.mesh-lbs-v1-') and path.suffix == '.npz' and not path.exists():
+        from .paths import MODELS
+        local = MODELS / 'body_models/smplx' / path.name
+        if local.is_file():return local
+    return path
+
+
+def _rebase(project, name):
     project = Path(project)
     path = Path(name)
     if not path.is_absolute():

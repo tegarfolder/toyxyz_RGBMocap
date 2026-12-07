@@ -168,6 +168,7 @@ def build_workspace(w):
     w.filename.setMinimumWidth(0)
     w.filename.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     top.addWidget(w.filename, 1)
+    top.addWidget(w.remote.button)
     root.addLayout(top)
 
     main = QSplitter(Qt.Horizontal)
@@ -887,6 +888,7 @@ def build_workspace(w):
     file_menu.addAction("Open Project Folder", w.open_folder)
     file_menu.addSeparator()
     file_menu.addAction("Settings...", lambda: show_appearance_settings(w))
+    file_menu.addAction("Remote and Backend Mode...", lambda: w.remote.open_settings())
     file_menu.addAction("Reset Panel Layout", lambda: w.reset_panel_layout())
     file_menu.addSeparator()
     file_menu.addAction("Exit", w.close)
@@ -902,6 +904,7 @@ def build_workspace(w):
         'Open Project...': 'Open saved motion and settings without reconstructing the video.',
         'Open Project Folder': 'Open the current project folder in File Explorer.',
         'Settings...': 'Choose the app theme and UI scale.',
+        'Remote and Backend Mode...': 'Run ExMR on another PC, or let team PCs use this one.',
         'Reset Panel Layout': 'Return the Movie Clip, 3D Viewport, Timeline and sidebar to their original sizes.',
         'Exit': 'Close RGB MoCap.',
         'Check System': 'Check hardware and required software. Results appear in the Console.',

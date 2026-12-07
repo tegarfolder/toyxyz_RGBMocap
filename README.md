@@ -174,6 +174,8 @@ do not put passwords or account tokens in the agent chat.
 
 For scripted reconstruction, export and streaming, see the [command-line guide](docs/CLI.md).
 
+To run ExMR on one worker PC for a whole team, see [Remote and Backend Mode](docs/REMOTE_MODE.md).
+
 ## Features
 
 - Choose [Motion FPS](docs/USER_GUIDE.md#motion-fps) to use 30 fps by default or preserve source timing in ExMR, FlowHMR and PromptHMR.

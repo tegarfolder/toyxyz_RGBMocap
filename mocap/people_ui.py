@@ -766,7 +766,7 @@ class PeopleWorkspace:
         if self.people_tracker.currentData() == 'sam31' and self.model_choice.currentData() in SUPPORTED:
             return self.find_people_sam31()
         from .models import missing
-        unavailable=missing('people')
+        unavailable=[] if self.remote.uses_worker(self.model_choice.currentData(),'people') else missing('people')
         if unavailable:
             self.status.setText('Prepare person detection models: '+', '.join(p.name for p in unavailable))
             self.open_model_manager();return
@@ -792,6 +792,9 @@ class PeopleWorkspace:
         if self.video_view.frame is None or self.contact_saving:
             return
         if missing('sam31_people'):
+            if self.remote.uses_worker(self.model_choice.currentData(),'people'):
+                self.status.setText('Remote Mode does not support SAM 3.1 tracking yet. Choose the Default person tracker.')
+                return
             self.status.setText('Prepare SAM 3.1 in Model Manager.')
             self.open_model_manager()
             return
@@ -835,7 +838,7 @@ class PeopleWorkspace:
             self.status.setText('Check at least one person in the Track tab to extract motion.')
             return True
         from .models import missing
-        unavailable=[model for stage in stages for model in ([] if self.model_choice.currentData()=='flowhmr' and stage=='flow_camera' and self.flow_sampling.currentData()==-1 else missing('flow_export' if self.model_choice.currentData()=='flowhmr' and stage in ('correct','export') else stage))]
+        unavailable=[model for stage in stages for model in ([] if self.remote.uses_worker(self.model_choice.currentData(),stage) or self.model_choice.currentData()=='flowhmr' and stage=='flow_camera' and self.flow_sampling.currentData()==-1 else missing('flow_export' if self.model_choice.currentData()=='flowhmr' and stage in ('correct','export') else stage))]
         if unavailable:
             self.status.setText('Prepare the required motion models first.');self.open_model_manager();return True
         root_manifest=json.loads((self.people_root/'project.json').read_text(encoding='utf-8'))
