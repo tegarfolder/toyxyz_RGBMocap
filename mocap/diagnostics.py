@@ -7,6 +7,10 @@ def collect() -> dict:
     import psutil
     result = {"platform": platform.platform(), "python": platform.python_version(),
               "ram_gib": round(psutil.virtual_memory().total / 1024**3, 1), "cuda": False}
+    from .team_runtime import is_team
+    if is_team():
+        result['setup'] = 'Team setup without AI packages. ExMR runs on the worker PC.'
+        return result
     try:
         import torch
         result["torch"] = torch.__version__

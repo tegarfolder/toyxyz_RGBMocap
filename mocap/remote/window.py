@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..paths import ROOT, worker_command
+from ..team_runtime import is_team
 from . import settings
 
 TITLE = 'Remote and Backend Mode'
@@ -26,6 +27,8 @@ NOTES = {
     settings.BACKEND: 'Team PCs can use this PC for ExMR, one job at a time. Keep RGB MoCap open. '
                       'This PC stays awake while the mode is on.',
 }
+TEAM_NOTE = ('This PC has the team setup. ExMR runs on the worker PC and the result comes back here. Enter the address and '
+             'key shown on the worker PC in File > Remote and Backend Mode.')
 FIELD = 'background:#454545; border:1px solid #242424; border-radius:3px; padding:3px 5px; min-height:20px;'
 
 
@@ -104,6 +107,8 @@ class RemoteController(QObject):
     # Backend process ------------------------------------------------------------
 
     def start(self):
+        if is_team() and settings.current_worker(self.value) is None:
+            QTimer.singleShot(0, self.open_settings)  # The first start on a team PC.
         if self.value['mode'] != settings.BACKEND or self.process is not None:
             return
         self.state, self.message, self.jobs = 'starting', '', []
@@ -270,9 +275,11 @@ class RemoteDialog(QDialog):
         self.choice = QComboBox()
         for title, mode in (('This PC only', settings.OFF), ('Remote Mode: use a worker PC', settings.REMOTE),
                             ('Backend Mode: share this PC', settings.BACKEND)):
-            self.choice.addItem(title, mode)
+            if mode == settings.REMOTE or not is_team():
+                self.choice.addItem(title, mode)
         self.choice.setCurrentIndex(self.choice.findData(self.value['mode']))
         self.choice.currentIndexChanged.connect(lambda _index: self.update_pages())
+        self.choice.setVisible(not is_team())
         layout.addWidget(self.choice)
         self.note = QLabel()
         self.note.setWordWrap(True)
@@ -372,7 +379,7 @@ class RemoteDialog(QDialog):
         return self.choice.currentData()
 
     def update_pages(self):
-        self.note.setText(NOTES[self.mode()])
+        self.note.setText(TEAM_NOTE if is_team() else NOTES[self.mode()])
         for mode, page in self.pages.items():
             page.setVisible(mode == self.mode())
         QTimer.singleShot(0, self.adjustSize)

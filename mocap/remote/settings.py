@@ -70,6 +70,9 @@ def normalize(value):
     selected = value.get('worker')
     if not any(worker['address'] == selected for worker in workers):
         selected = workers[0]['address'] if workers else ''
+    from ..team_runtime import is_team
+    if is_team():
+        mode = REMOTE  # A team PC has no AI packages to process or share.
     return dict(mode=mode if mode in MODES else OFF, worker=selected, workers=workers,
                 backend=dict(port=clean_port(backend.get('port')), key=clean_key(backend.get('key')),
                              keep_days=clean_days(backend.get('keep_days'))))

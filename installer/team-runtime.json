@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "description": "Packages of installer/runtime-lock.json that a team PC needs. AI processing runs on the worker PC.",
+  "packages": {
+    "shared": ["colorama", "numpy", "opencv-python", "psutil", "scipy", "tqdm"],
+    "gui": ["pyside6", "pyside6-essentials", "pyside6-addons", "shiboken6"]
+  },
+  "omitted": ["torch", "timm"],
+  "fresh_free_bytes_required": 6442450944
+}

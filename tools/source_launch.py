@@ -19,8 +19,11 @@ def verify(root):
         raise RuntimeError('Update was not completed. Run install.cmd to repair before launching.')
     try:
         state = json.loads((root/'.setup/git-runtime-state.json').read_text(encoding='utf8'))
-        for key, path in [('lock_sha256', 'installer/runtime-lock.json'), ('registry_sha256', 'mocap/runtime_registry.py'),
-                          ('support_sha256', 'installer/git-support-lock.json'), ('assets_sha256', 'installer/external-assets.json')]:
+        contracts = [('lock_sha256', 'installer/runtime-lock.json'), ('registry_sha256', 'mocap/runtime_registry.py'),
+                     ('support_sha256', 'installer/git-support-lock.json'), ('assets_sha256', 'installer/external-assets.json')]
+        if 'team_sha256' in state:
+            contracts.append(('team_sha256', 'installer/team-runtime.json'))
+        for key, path in contracts:
             if state[key] != hashlib.sha256((root/path).read_bytes()).hexdigest():
                 raise ValueError('Installed dependencies do not match this source version.')
     except (OSError, KeyError, ValueError) as error:

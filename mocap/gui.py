@@ -730,13 +730,17 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         if tool.key=='vidihand2' and self.first_person_camera.currentData()=='automatic':
             required.update(STAGE_REQUIREMENTS['flow_camera'])
         on_worker = self.remote.uses_worker(tool.key, 'exmr')
-        unavailable = [] if on_worker else [BY_KEY[key] for key in sorted(required) if not ready(BY_KEY[key])]
+        from .team_runtime import is_team
+        can_process = on_worker or not is_team()
+        unavailable = [] if on_worker or not can_process else [BY_KEY[key] for key in sorted(required) if not ready(BY_KEY[key])]
         count = len(required) - len(unavailable)
         scope = "managed files" if tool.key == "vidihand2" else "required files"
         text = f"{tool.label} {scope} ready: {count}/{len(required)}"
         if on_worker:
             place = self.remote.worker_label()
             text = f"{tool.label} runs on the worker PC {place}. No models are needed here." if place else "Choose the worker PC in File > Remote and Backend Mode."
+        elif not can_process:
+            text = f"{tool.label} cannot run on this PC. The team setup processes ExMR on the worker PC."
         elif self.remote.remote:
             text += "\nRemote Mode supports ExMR for now. This model runs on this PC."
         if unavailable:
@@ -753,7 +757,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
         self.readiness.setToolTip(tooltip_text("Missing required models:\n" + "\n".join(model.name for model in unavailable) if unavailable else ""))
         self.readiness.setText(text)
         for button in (self.models_button, self.analyze_button, self.run_button):
-            button.setEnabled(not self.busy)
+            button.setEnabled(not self.busy and can_process)
         self.cancel_button.setEnabled(self.busy)
         self.check_system_action.setEnabled(not self.busy)
         self.model_choice.setEnabled(not self.busy and not self.contact_saving)
@@ -1993,6 +1997,8 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             data = event["result"]
             self.log.append(json.dumps(data, ensure_ascii=False, indent=2))
             self.hardware_summary = f"{data.get('gpu', 'GPU unavailable')} · RAM {data.get('ram_gib', '?')}GB · CUDA check {'Passed' if data.get('cuda_matmul_verified') else 'Unavailable'}"
+            if 'setup' in data:
+                self.hardware_summary = f"{data['setup']} RAM {data.get('ram_gib', '?')}GB."
             self.status.setText(self.hardware_summary)
         elif kind in {"failed", "blocked"}:
             self.failed = True

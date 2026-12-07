@@ -13,6 +13,8 @@ COMPAT = ROOT / "native_compat"
 
 
 def worker_command(stage: str, *args: str) -> list[str]:
+    from .team_runtime import check_stage
+    check_stage(stage, args)
     if stage == 'face_track':
         from .face_runtime import command as face_command
         return face_command(args)

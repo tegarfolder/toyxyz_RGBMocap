@@ -326,7 +326,8 @@ def reconstruct(args, report):
             plan['refine_camera_rotation'] = args.refine_camera_rotation
         return plan
     if absent:
-        raise ValueError('Prepare these models in Model Manager: ' + ', '.join(absent))
+        from .team_runtime import missing_models as missing_text
+        raise ValueError(missing_text(absent))
     env = environment(compute, exmr, flow)
     jobs = video_jobs(video, first, last, args.model, discovery or stages,
                      result=None if discovery else kind, correction=correction,

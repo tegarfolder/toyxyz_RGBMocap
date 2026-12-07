@@ -433,9 +433,13 @@ class PeopleWorkspace:
         self.motion_fps.setToolTip(reason or 'Choose the frame rate for inference and the resulting motion. Original FPS requires constant frame rate video.')
         self.motion_fps.setEnabled(enabled and self.video_readable)
         from .rife_video import recipe
-        self.rife_interpolation.setEnabled(enabled and self.video_readable and self.motion_fps.currentData() != 'original'
+        from .team_runtime import NEEDS_FULL, TOOLS, is_team
+        team = is_team()
+        if team:
+            self.rife_interpolation.setToolTip(NEEDS_FULL)
+        self.rife_interpolation.setEnabled(enabled and not team and self.video_readable and self.motion_fps.currentData() != 'original'
                                            and any(recipe(True, fps) for fps in self.rife_input_rates()))
-        self.find_person_button.setEnabled(enabled and self.video_readable)
+        self.find_person_button.setEnabled(enabled and self.video_readable and (not team or self.model_choice.currentData() in TOOLS))
         self.people_list.setEnabled(enabled)
         self.person_takes.setEnabled(enabled)
         self.sync_object_readiness()

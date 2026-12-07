@@ -69,6 +69,8 @@ def runtime_ready(model):
 def start_model():
     """The last offline model picked in the selector, or ExMR when none is saved or its runtime is missing."""
     from .motion_tools import MOTION_TOOLS
+    from .team_runtime import is_team
+    if is_team():return DEFAULT_MODEL
     model = saved(MODEL)
     tool = MOTION_TOOLS.get(model) if isinstance(model, str) else None
     return model if tool is not None and runtime_ready(model) else DEFAULT_MODEL

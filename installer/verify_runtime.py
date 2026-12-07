@@ -7,6 +7,9 @@ spec=importlib.util.spec_from_file_location('runtime_registry',registry)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 base_root=root
 if group.get('base') and not (root/'runtime/python.exe').is_file(): base_root=Path(sys.argv[4])
+# The team setup leaves out the AI packages (installer/team-runtime.json).
+omitted=set(group.get('omitted',()));profile=module.PROFILES[group['key']]
+profile['packages']={name:version for name,version in profile['packages'].items() if name not in omitted}
 report=module.activate(root,group['key'],base_root)
 folder=root/group['target'];site=folder/'Lib/site-packages' if not group.get('base') and group['key'] in {'shared','exmr'} else folder
 distributions={d.metadata['Name'].lower().replace('_','-'):d for d in metadata.distributions(path=[str(site)])}
@@ -28,11 +31,14 @@ for p in group['packages']:
             value=base64.urlsafe_b64encode(h.digest()).rstrip(b'=').decode()
             if value!=entry.hash.value: raise RuntimeError('Damaged runtime file: '+str(path))
         checked+=1
-import torch,numpy,scipy,cv2,timm
+import numpy,scipy,cv2
+if not omitted:
+    import torch,timm
+    report['torch']=torch.__version__
 if group['key']=='hand': import ultralytics
 if group['key']=='gui':
     import PySide6
     from PySide6 import QtWidgets,QtOpenGLWidgets
     if PySide6.__version__!='6.8.3':raise RuntimeError('GUI Qt version mismatch')
-report.update(checked_files=checked,torch=torch.__version__,numpy=numpy.__version__,scipy=scipy.__version__)
+report.update(checked_files=checked,numpy=numpy.__version__,scipy=scipy.__version__)
 print(json.dumps(report))

@@ -11,7 +11,6 @@ def stamp(paths):
 
 
 def prepare(project,kind,out):
-    import torch
     from mocap.paths import MODELS
     from mocap.motion_tools import RESULTS
     from mocap.project_storage import resolve_reference
@@ -20,7 +19,7 @@ def prepare(project,kind,out):
     from . import surface
     from mocap.surface_roll import confidence_solve
     from mocap.bone_overlay import reference_frame
-    torch.set_num_threads(2)
+    from mocap.saved_motion import load_results,body_from_preview
     project=Path(project);metadata=project/(kind+'_mixamo.json')
     info=json.loads(metadata.read_text(encoding='utf8'))
     fps=float(info.get('fps',30.))
@@ -46,7 +45,10 @@ def prepare(project,kind,out):
         from mocap.mamma_body import body_path
         bodypath=body_path(project)
     else:bodypath=MODELS/('body_models/smplh/neutral/model.npz' if topology=='smplh' else 'body_models/smplx/SMPLX_NEUTRAL.npz')
-    paths.append(bodypath)
+    # A team PC has no body model. The preview from the worker PC contains the
+    # same surface, and its joints give the neutral joints.
+    saved_body=topology=='smplx' and model!='mamma' and not bodypath.is_file()
+    paths.append(project/(kind+'_joints.npz') if saved_body else bodypath)
     before=stamp(paths)
     frames=np.load(paths[1],mmap_mode='r');asset=np.load(paths[2]);n=len(frames)
     if n<2:raise ValueError('Retargeting requires at least two source frames.')
@@ -54,8 +56,8 @@ def prepare(project,kind,out):
     points=np.array(frames[:,:22,:3,3],float)
     world=R.from_matrix(frames[:,:22,:3,:3].reshape(-1,3,3)).as_matrix().reshape(n,22,3,3)
     rest=np.array(asset['rest'][:22],float)
-    params=torch.load(paths[3],map_location='cpu',weights_only=False)
-    body=np.load(bodypath,allow_pickle=True)
+    params=load_results(paths[3],threads=2)
+    if not saved_body:body=np.load(bodypath,allow_pickle=True)
     if topology=='smplh':
         beta=params['shapes'].numpy().reshape(-1)
         x=params['rot6d'].numpy().reshape(n,52,3,2);u=x[...,0];u=u/np.maximum(np.linalg.norm(u,axis=-1,keepdims=True),1e-12)
@@ -71,8 +73,14 @@ def prepare(project,kind,out):
     if info.get('camera_alignment') is not None:
         native=np.asarray(info['camera_alignment'])[:3,:3]@native
     native=R.from_matrix(native.reshape(-1,3,3)).as_matrix().reshape(n,22,3,3)
-    vertices=body['v_template']+np.einsum('vck,k->vc',body['shapedirs'][:,:,:len(beta)],beta)
-    neutral=body['J_regressor']@vertices;weights=body['weights']
+    if saved_body:
+        body=np.load(resolve_reference(project,mesh_info['asset']));preview=np.load(project/mesh_info['frames_file'],mmap_mode='r')
+        with np.load(project/(kind+'_joints.npz')) as saved:
+            vertices,neutral,weights=body_from_preview(body,preview,saved['joints'],beta)
+        preview._mmap.close();body_faces=body['faces']
+    else:
+        vertices=body['v_template']+np.einsum('vck,k->vc',body['shapedirs'][:,:,:len(beta)],beta)
+        neutral=body['J_regressor']@vertices;weights=body['weights'];body_faces=body['f']
     active=np.zeros((n,4),bool)
     if contacts.exists():
         with np.load(contacts) as c:
@@ -126,7 +134,7 @@ def prepare(project,kind,out):
     if placement is not None:extra['contact_world']=placement
     np.savez(out/'motion-source.npz',names=info['names'][:22],parents=PARENTS,rest=rest,points=points,world=world,local=local_from_world(world),origin=origin,fps=fps,**extra)
     np.savez(out/'motion-source-contacts.npz',active=active,fps=fps)
-    np.savez(out/'motion-source-neutral.npz',vertices=vertices,rest=neutral,faces=body['f'],weights=weights,native_world=native)
+    np.savez(out/'motion-source-neutral.npz',vertices=vertices,rest=neutral,faces=body_faces,weights=weights,native_world=native)
     if 'fbx_rest_frames' not in asset:raise ValueError('Prepare Preview again to create the current FBX neutral reference.')
     N=asset['fbx_rest_frames'][:22]@asset['fbx_display_frames'][:22].swapaxes(-1,-2)
     np.savez(out/'motion-neutral-calibration.npz',neutral=N)

@@ -41,6 +41,16 @@ size or time. Never put a worker address or key in a project. Accept only listed
 stages, options and names inside the job folder. When a new receipt hashes file
 times into a digest, as `scene_floor.py` does, convert it in `relay.py` too.
 
+`install_team.cmd` is the light setup for team PCs. `installer/team-runtime.json`
+lists its packages, a subset of `runtime-lock.json`. `tools/team_install.py` picks
+the kind: updates and repairs keep it, `--full` changes a team PC to the full
+installation, and a full installation is never reduced. `mocap/team_runtime.py`
+must stay the only place that knows what a team PC can run. A step in
+`LOCAL_STAGES` may not import PyTorch, the body model or other AI packages; use
+`saved_motion.py` to read results there. Start runtimes through
+`team_runtime.activate`, and do not change `runtime_registry.py` for this: every
+existing installation would have to run setup again.
+
 ## Start and update
 
 Use the Windows commands on `main`. For platform-specific setup and current

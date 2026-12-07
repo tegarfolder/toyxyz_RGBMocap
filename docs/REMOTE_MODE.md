@@ -6,18 +6,46 @@ Run ExMR on one worker PC and use the result on other PCs in the same office.
 - **Team PC**: uses **Remote Mode**. It needs no AI models for ExMR. It keeps the
   finished project, shows it, exports it and streams it to Blender.
 
-Both PCs run `install.cmd` and need the same RGB MoCap version. The light setup
-without the AI runtimes is not available yet.
+Both PCs need the same RGB MoCap version, from the same Git repository and branch.
+
+## Install
+
+| PC | Run | Download | Disk space |
+| --- | --- | --- | --- |
+| Worker PC | `install.cmd`, then Model Manager | about 8 GB, plus the models | about 35 GB free for setup, plus the models |
+| Team PC | `install_team.cmd` | about 1 GB | 6 GB free for setup, about 3.5 GB used |
+
+The team setup has the app, Blender and FFmpeg. It leaves out PyTorch and the
+other AI packages, so the PC needs no NVIDIA GPU for ExMR. The
+3D preview needs OpenGL 4.3. Use a short folder such as `C:\RGBMoCap`.
+
+A PC that already has the full installation does not need the team setup. Turn on
+Remote Mode there.
+
+`update.cmd` and `install.cmd` keep the team setup. To run AI models on a team PC
+later, run `install.cmd --full`. It downloads the full installation.
 
 ## Set up
 
 1. On the worker PC, open **File > Remote and Backend Mode**, choose **Backend
    Mode** and press **OK**. If Windows Firewall asks, allow Python on private
    networks. Note the address and the key.
-2. On each team PC, open the same window and choose **Remote Mode**. Enter the
-   address and the key, then press **Test Connection**.
+2. Start RGB MoCap on each team PC. With the team setup, the window for the worker
+   PC opens by itself. With the full installation, open **File > Remote and Backend
+   Mode** and choose **Remote Mode**. Enter the address and the key, then press
+   **Test Connection**.
 3. Choose ExMR and work as usual. The button at the top right shows the mode.
    Click it to see the worker's queue.
+
+## What the team setup can do
+
+| Works on the team PC | Needs the full installation |
+| --- | --- |
+| ExMR, Find person and Motion Correction, on the worker PC | Other motion models |
+| Preview, projects, webcam recording | Full-body check while recording |
+| FBX, BVH and Blend export | RIFE Frame Interpolation |
+| Character import and retargeting | Track Face, SAM 3.1 and object tracking |
+| Streaming to Blender | Reconstruction with `RGBMoCapCLI.cmd` (its exports work) |
 
 ## Change the worker PC
 
@@ -38,7 +66,8 @@ worker with the same model files reuses finished ExMR steps.
   prepared clip.
 - The worker runs one job at a time. Its own jobs wait in the same queue.
 - **Cancel** stops the job on the worker and frees its place in the queue.
-- Other motion models and SAM 3.1 tracking still run on the team PC.
+- Other motion models and SAM 3.1 tracking do not use the worker. They run on a PC
+  with the full installation.
 
 ## Queue
 
@@ -77,4 +106,4 @@ they are loaded. Share the key only with your team. **New Key** locks out
 everyone who has the old one.
 
 The team PC receives one file derived from the SMPL-X body model, for the 3D
-surface. Check that your model licences allow this use in your team.
+surface and character retargeting. Check that your model licences allow this use in your team.

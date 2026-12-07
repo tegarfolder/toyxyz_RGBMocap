@@ -13,7 +13,7 @@ parser.add_argument('--frames', type=int)
 parser.add_argument('--camera', choices=('saved', 'refined'))
 args = parser.parse_args()
 
-from mocap.runtime_registry import activate
+from mocap.team_runtime import activate
 activate(root, 'gui')
 from mocap.runtime_limits import configure_preview_cpu
 configure_preview_cpu()

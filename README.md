@@ -175,6 +175,7 @@ do not put passwords or account tokens in the agent chat.
 For scripted reconstruction, export and streaming, see the [command-line guide](docs/CLI.md).
 
 To run ExMR on one worker PC for a whole team, see [Remote and Backend Mode](docs/REMOTE_MODE.md).
+The other PCs then use `install_team.cmd`, a light setup without AI packages.
 
 ## Features
 
