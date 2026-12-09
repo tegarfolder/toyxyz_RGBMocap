@@ -41,7 +41,9 @@ size or time. Never put a worker address or key in a project. Accept only listed
 stages, options and names inside the job folder. When a new receipt hashes file
 times into a digest, as `scene_floor.py` does, convert it in `relay.py` too.
 
-`install_team.cmd` is the light setup for team PCs. `installer/team-runtime.json`
+`install_team.cmd` is the light setup for team PCs. After each successful run it
+writes the current user's Start menu entry **RGB MoCap** for `RGBMoCap.cmd`, with
+`assets/rgbmocap.ico`. A failure there does not fail the setup. `installer/team-runtime.json`
 lists its packages, a subset of `runtime-lock.json`. `tools/team_install.py` picks
 the kind: updates and repairs keep it, `--full` changes a team PC to the full
 installation, and a full installation is never reduced. `mocap/team_runtime.py`

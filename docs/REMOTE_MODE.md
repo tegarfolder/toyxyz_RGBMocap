@@ -18,6 +18,9 @@ Both PCs need the same RGB MoCap version, from the same Git repository and branc
 The team setup has the app, Blender and FFmpeg. It leaves out PyTorch and the
 other AI packages, so the PC needs no NVIDIA GPU for ExMR. The
 3D preview needs OpenGL 4.3. Use a short folder such as `C:\RGBMoCap`.
+When it finishes, start RGB MoCap from the Start menu. If you move the folder, run
+`install_team.cmd` again to update the Start menu entry. If you delete the folder,
+also remove **RGB MoCap** from the Start menu.
 
 A PC that already has the full installation does not need the team setup. Turn on
 Remote Mode there.
