@@ -100,10 +100,9 @@ def prepare_cameras(root):
         import psutil
         if psutil.virtual_memory().available<1024**3:
             raise MemoryError('Free at least 1 GiB RAM to prepare shared scene cameras.')
-        import torch
-        torch.set_num_threads(1)
         from scipy.spatial.transform import Rotation
         from .paths import MODELS
+        from .saved_motion import load_results
         model=MODELS/'body_models/smplx/SMPLX_NEUTRAL.npz'
         pelvis_template=pelvis_shapes=None
         if model.exists():
@@ -113,7 +112,7 @@ def prepare_cameras(root):
                 pelvis_shapes=np.einsum('v,vci->ci',regressor,data['shapedirs'][...,:10])
         for project in missing:
             sources=camera_sources(project)
-            record=torch.load(project/'hmr4d_results.pt',map_location='cpu',weights_only=False,mmap=True)
+            record=load_results(project/'hmr4d_results.pt',mmap=True)
             world,incam=record['smpl_params_global'],record['smpl_params_incam']
             if pelvis_template is not None:
                 pelvis=pelvis_template+pelvis_shapes@world['betas'][0].numpy()
@@ -144,7 +143,7 @@ def prepare_cameras(root):
             with np.load(project/'tracking.npz',allow_pickle=False) as tracking:K=tracking['K'].tolist()
             htd=True
             if (project/'opt_results.pt').exists():
-                refined=torch.load(project/'opt_results.pt',map_location='cpu',weights_only=False,mmap=True)
+                refined=load_results(project/'opt_results.pt',mmap=True)
                 meta=refined.get('meta',{})
                 trajectory=refined.get('T_w2c_optimized')
                 htd=bool(meta.get('camera_locked')) and trajectory is not None and trajectory.shape==(len(world['transl']),4,4)

@@ -151,7 +151,8 @@ class FaceWorkspace:
                 self.status.setText('Face tracking unavailable: '+str(error))
 
     def queue_face_after_reconstruction(self):
-        if self.model_choice.currentData()=='vidihand2':
+        from .team_runtime import is_team
+        if self.model_choice.currentData()=='vidihand2' or is_team():
             return
         if (self.jobs or self.failed or self.cancelled or not self.track_face.isChecked()
                 or not self._batch_has_motion or self.current_stage not in

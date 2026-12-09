@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 root=Path(__file__).resolve().parent
 sys.path.insert(0,str(root))
-from mocap.runtime_registry import activate, profile_for
+from mocap.team_runtime import activate, profile_for
 if len(sys.argv)>1 and sys.argv[1]=='--runtime-check':
     print(json.dumps(activate(root,sys.argv[2])))
 else:

@@ -166,7 +166,7 @@ def main(argv=None):
         mutates = not read_only and not getattr(args, 'dry_run', False)
         with app_lock(ROOT) if mutates else nullcontext():
             verify(ROOT)
-            from .runtime_registry import activate
+            from .team_runtime import activate
             activate(ROOT, 'gui')
             from .runtime_limits import configure_preview_cpu
             configure_preview_cpu()

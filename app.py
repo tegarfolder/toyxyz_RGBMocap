@@ -47,6 +47,8 @@ def main():
     if args.project:
         window.load_project(args.project)
     window.show()
+    if not args.smoke_screenshot:
+        window.remote.start()
     if args.smoke_camera_distance is not None:
         window.motion_view.auto_fit = False
         window.motion_view.distance = max(0.4, min(80, args.smoke_camera_distance))

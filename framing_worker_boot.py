@@ -5,7 +5,7 @@ import sys
 
 root=Path(__file__).resolve().parent
 sys.path.insert(0,str(root))
-from mocap.runtime_registry import activate
+from mocap.team_runtime import activate
 
 if __name__=='__main__':
     try:

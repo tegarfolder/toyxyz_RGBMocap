@@ -25,6 +25,34 @@ adjustments remain valid when Prepare Preview replaces derived joints or meshes.
 Tie placement validity to the saved camera reference and its reconstruction.
 See the [manual camera guide](USER_GUIDE.md#adjust-the-camera-and-motion-together).
 
+## Remote and Backend Mode
+
+`mocap/remote` runs ExMR stages on another PC; see [the user guide](REMOTE_MODE.md).
+`relay.py` replaces one local worker process and keeps its arguments, events and
+exit code. `server.py` runs the ordinary worker command, one job at a time. A job
+belongs to the server, not to a connection: the relay reads its numbered output
+and may reconnect, so every file request must be safe to repeat, and Cancel is
+its own request. `copies.py` removes unused copies. A missing copy must never
+look like files deleted on purpose, because `fetch` would delete the originals.
+Keep modified times exact in both directions: result receipts depend on them.
+Receipts also record the times of app code and models. `files.Stamps` exchanges
+those pairs only for files with the same SHA-256, without changing a receipt's
+size or time. Never put a worker address or key in a project. Accept only listed
+stages, options and names inside the job folder. When a new receipt hashes file
+times into a digest, as `scene_floor.py` does, convert it in `relay.py` too.
+
+`install_team.cmd` is the light setup for team PCs. After each successful run it
+writes the current user's Start menu entry **RGB MoCap** for `RGBMoCap.cmd`, with
+`assets/rgbmocap.ico`. A failure there does not fail the setup. `installer/team-runtime.json`
+lists its packages, a subset of `runtime-lock.json`. `tools/team_install.py` picks
+the kind: updates and repairs keep it, `--full` changes a team PC to the full
+installation, and a full installation is never reduced. `mocap/team_runtime.py`
+must stay the only place that knows what a team PC can run. A step in
+`LOCAL_STAGES` may not import PyTorch, the body model or other AI packages; use
+`saved_motion.py` to read results there. Start runtimes through
+`team_runtime.activate`, and do not change `runtime_registry.py` for this: every
+existing installation would have to run setup again.
+
 ## Start and update
 
 Use the Windows commands on `main`. For platform-specific setup and current

@@ -12,7 +12,7 @@ with app_lock(root):
         verify(root)
     except RuntimeError as error:
         raise SystemExit(str(error)) from None
-    from mocap.runtime_registry import activate
+    from mocap.team_runtime import activate
     activate(root,'gui')
     from app import main
     raise SystemExit(main())

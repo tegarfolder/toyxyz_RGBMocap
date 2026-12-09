@@ -168,6 +168,7 @@ def build_workspace(w):
     w.filename.setMinimumWidth(0)
     w.filename.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     top.addWidget(w.filename, 1)
+    top.addWidget(w.remote.button)
     root.addLayout(top)
 
     main = QSplitter(Qt.Horizontal)
@@ -474,6 +475,12 @@ def build_workspace(w):
     from .local_choices import start_model
     w.model_choice.setCurrentIndex(w.model_choice.findData(start_model()))
     w.model_choice.setItemData(w.model_choice.findData('gvhmr'), tooltip_text('GVHMR: body tracking with optional hand and foot refinement. Sometimes better for unusual poses such as backflips in our subjective tests.'), Qt.ToolTipRole)
+    from .team_runtime import NEEDS_FULL, TOOLS, is_team
+    if is_team():
+        for index in range(w.model_choice.count()):
+            if w.model_choice.itemData(index) not in TOOLS:
+                w.model_choice.model().item(index).setEnabled(False)
+                w.model_choice.setItemData(index, tooltip_text(NEEDS_FULL), Qt.ToolTipRole)
     selector.addWidget(w.model_choice)
     w.htd_refine = QCheckBox("HTD Refine")
     w.htd_refine.setChecked(True)
@@ -719,6 +726,7 @@ def build_workspace(w):
     setup.addWidget(w.readiness)
     w.models_button = button("Model Manager", w.open_model_manager, setup)
     w.models_button.setToolTip('Download or import the files needed by the selected AI model.')
+    w.models_button.setVisible(not is_team())
     shared_settings.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Maximum)
     first_person_page=QWidget()
     first_person_page.setProperty("motion_tool","vidihand2")
@@ -887,6 +895,7 @@ def build_workspace(w):
     file_menu.addAction("Open Project Folder", w.open_folder)
     file_menu.addSeparator()
     file_menu.addAction("Settings...", lambda: show_appearance_settings(w))
+    file_menu.addAction("Remote and Backend Mode...", lambda: w.remote.open_settings())
     file_menu.addAction("Reset Panel Layout", lambda: w.reset_panel_layout())
     file_menu.addSeparator()
     file_menu.addAction("Exit", w.close)
@@ -902,6 +911,7 @@ def build_workspace(w):
         'Open Project...': 'Open saved motion and settings without reconstructing the video.',
         'Open Project Folder': 'Open the current project folder in File Explorer.',
         'Settings...': 'Choose the app theme and UI scale.',
+        'Remote and Backend Mode...': 'Run ExMR on another PC, or let team PCs use this one.',
         'Reset Panel Layout': 'Return the Movie Clip, 3D Viewport, Timeline and sidebar to their original sizes.',
         'Exit': 'Close RGB MoCap.',
         'Check System': 'Check hardware and required software. Results appear in the Console.',

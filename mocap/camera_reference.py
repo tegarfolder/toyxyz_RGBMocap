@@ -27,10 +27,9 @@ def reference(project):
     sources={name:file_stat(project/name) for name in names}
     import psutil
     if psutil.virtual_memory().available<512*1024**2:raise MemoryError('Free at least 512 MiB RAM to read the saved camera.')
-    import torch
-    torch.set_num_threads(1)
     from scipy.spatial.transform import Rotation
-    motion=torch.load(project/'hmr4d_results.pt',map_location='cpu',weights_only=True,mmap=True)
+    from .saved_motion import load_results
+    motion=load_results(project/'hmr4d_results.pt',weights_only=True,mmap=True)
     world,incam=motion['smpl_params_global'],motion['smpl_params_incam']
     # Read only one joint directly from the archive; do not extract a preview cache.
     with zipfile.ZipFile(project/'initial_joints.npz') as archive:

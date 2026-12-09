@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 if not exist "runtime\python.exe" (
-  echo RGB MoCap is not installed. Run install.cmd first.
+  echo RGB MoCap is not installed. Run install.cmd first, or install_team.cmd on a team PC.
   pause
   exit /b 1
 )

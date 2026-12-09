@@ -177,7 +177,8 @@ def reconstruct(args, video, report):
         return {**plan, 'dry_run': True, 'missing_models': missing,
                 'range_seconds': [request['start'], request['end']]}
     if missing:
-        raise ValueError('Prepare these models in Model Manager: ' + ', '.join(missing))
+        from .team_runtime import missing_models as missing_text
+        raise ValueError(missing_text(missing))
     verify_runtime(model, request)
     path, jobs = write_jobs(model, request)
     try:
