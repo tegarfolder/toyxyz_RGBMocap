@@ -7,7 +7,7 @@ Both live in View3D > Sidebar > RGB MoCap.
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 7, 0), 'category': 'Animation',
+    'version': (1, 10, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
     'description': 'Receive and bake the RGB MoCap bone stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
@@ -25,7 +25,7 @@ from bpy.app.handlers import persistent
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
 from bpy.types import Operator, Panel, PropertyGroup
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 PORT = 49168
 LIMIT = 1024 * 1024
@@ -1057,6 +1057,108 @@ def body_frame(obj, B, lthigh, rthigh):
     return Matrix((left, fwd, up)).transposed(), up
 
 
+# Finger joint ranges in degrees, relative to the target's rest pose:
+# (most extension, most flexion, most sideways bend either way). Sideways is measured
+# against the knuckle line, and curling fingers converge toward the thumb, so the sideways
+# ranges are generous: only clearly impossible bends are corrected.
+FINGER_LIMITS = ((-35.0, 90.0, 35.0),     # knuckle (MCP); flexion per finger below
+                 (-10.0, 110.0, 25.0),    # middle joint (PIP)
+                 (-30.0, 80.0, 25.0))     # tip joint (DIP)
+MCP_FLEX = {"Index": 90.0, "Middle": 95.0, "Ring": 100.0, "Pinky": 105.0}
+
+
+def _joint_basis(p, lat):
+    """Orthonormal (forward p, palm-side d, lateral l) for a finger joint whose parent segment
+    points along p; lat is the hand's knuckle line (index -> pinky), which stays close to the
+    hinge axis of every finger joint however far the finger curls."""
+    l = (lat - p * lat.dot(p)).normalized()
+    return p, l.cross(p), l
+
+
+def _joint_angles(p, c, lat):
+    p, d, l = _joint_basis(p, lat)
+    return math.atan2(c.dot(d), c.dot(p)), math.asin(max(-1.0, min(1.0, c.dot(l))))
+
+
+def _joint_dir(p, lat, flex, side):
+    p, d, l = _joint_basis(p, lat)
+    return (p * math.cos(flex) + d * math.sin(flex)) * math.cos(side) + l * math.sin(side)
+
+
+def finger_limiter(TB, prof):
+    """{target finger bone: (chain, joint index)} for the index-to-pinky chains, with each
+    joint's rest angles, used to keep tracked fingers inside natural ranges (FINGER_LIMITS).
+    Directions are kept in the hand bone's / each finger bone's own axes so they follow the
+    solved pose."""
+    s2t = {s: t for s, t, _, _ in prof["map"]}
+    out = {}
+    for side in ("Left", "Right"):
+        hand = s2t.get(f"{side}Hand")
+        fing = {f: [s2t.get(f"{side}Hand{f}{i}") for i in (1, 2, 3)]
+                for f in ("Index", "Middle", "Ring", "Pinky")}
+        fing = {f: b for f, b in fing.items() if all(x in TB for x in b if x) and all(b)}
+        if hand not in TB or "Index" not in fing or "Pinky" not in fing:
+            continue
+        h3 = TB[hand].matrix_local.to_3x3()
+        h3i = h3.inverted()
+        w = TB[hand].head_local
+        mi, mp = TB[fing["Index"][0]].head_local, TB[fing["Pinky"][0]].head_local
+        n = (mi - w).cross(mp - w)
+        palm = (n if side == "Right" else -n).normalized()     # toward the palm
+        lat = (mp - mi).normalized()
+        fwd = (TB[fing.get("Middle", fing["Index"])[0]].head_local - w).normalized()
+        if lat.cross(fwd).dot(palm) < 0:        # make lateral x forward point to the palm
+            lat = -lat
+        lat_l = h3i @ lat
+        for f, bones in fing.items():
+            segs = []
+            for j, b in enumerate(bones):
+                nxt = TB[bones[j + 1]].head_local if j < 2 else TB[b].tail_local
+                segs.append((TB[b].matrix_local.to_3x3().inverted() @ (nxt - TB[b].head_local)).normalized())
+            meta = (h3i @ (TB[bones[0]].head_local - w)).normalized()
+            ch = dict(hand=hand, bones=bones, segs=segs, meta=meta, lat=lat_l, rest=[], finger=f)
+            for j, b in enumerate(bones):
+                p = (h3 @ meta) if j == 0 else TB[bones[j - 1]].matrix_local.to_3x3() @ segs[j - 1]
+                c = TB[b].matrix_local.to_3x3() @ segs[j]
+                ch["rest"].append(_joint_angles(p.normalized(), c.normalized(), lat))
+            for j, b in enumerate(bones):
+                out[b] = (ch, j)
+    return out
+
+
+def limit_finger(desired, n, flim, Mw):
+    """Rotate a solved finger bone (armature-space 3x3 `desired`) back inside its joint range.
+    Its children keep their own solved directions, so curl the tracker put on an impossible
+    joint moves to the next joint and the fingertip keeps pointing the same way.
+    Returns (desired, clamped)."""
+    ch, j = flim[n]
+    if ch["hand"] not in Mw:
+        return desired, False
+    h3 = Mw[ch["hand"]].to_3x3()
+    lat = (h3 @ ch["lat"]).normalized()
+    if j == 0:
+        p = h3 @ ch["meta"]
+    else:
+        prev = ch["bones"][j - 1]
+        if prev not in Mw:
+            return desired, False
+        p = Mw[prev].to_3x3() @ ch["segs"][j - 1]
+    p = p.normalized()
+    c = (desired @ ch["segs"][j]).normalized()
+    flex, side = _joint_angles(p, c, lat)
+    rf, rs = ch["rest"][j]
+    lo, hi, sm = FINGER_LIMITS[j]
+    if j == 0:
+        hi = MCP_FLEX.get(ch["finger"], hi)
+    lo, hi, sm = math.radians(lo), math.radians(hi), math.radians(sm)
+    flex2 = min(max(flex, rf + lo), rf + hi)
+    side2 = min(max(side, rs - sm), rs + sm)
+    if flex2 == flex and side2 == side:
+        return desired, False
+    c2 = _joint_dir(p, lat, flex2, side2)
+    return c.rotation_difference(c2).to_matrix() @ desired, True
+
+
 def snap_axes(C, max_deg=10.0):
     cols = []
     for j in range(3):
@@ -1095,6 +1197,135 @@ def _reassign_action(obj, act):
         ad.action_slot = slot
 
 
+def _slot_fcurves(obj):
+    """F-curves of the object's action for its assigned slot (layered actions) or the legacy list."""
+    ad = obj.animation_data
+    act = ad.action
+    slot = getattr(ad, "action_slot", None)
+    if hasattr(act, "layers") and slot is not None:
+        out = []
+        for layer in act.layers:
+            for strip in layer.strips:
+                cb = strip.channelbag(slot)
+                if cb:
+                    out += list(cb.fcurves)
+        return out
+    return list(act.fcurves)
+
+
+def direct_poses(S):
+    """Return a function frame -> {bone: armature-space pose matrix} that reads the source
+    action's F-curves directly, so a frame costs no scene evaluation (changing the scene
+    frame re-evaluates every object, ~40 ms in a character scene). Returns None when the
+    source needs Blender's own evaluation: constraints, drivers, NLA, partial action
+    influence, axis-angle rotation or non-default bone inheritance."""
+    ad = S.animation_data
+    if (ad is None or ad.action is None or len(ad.drivers) or S.data.pose_position != "POSE"
+            or any(not t.mute for t in ad.nla_tracks)
+            or getattr(ad, "action_influence", 1.0) < 1.0
+            or getattr(ad, "action_blend_type", "REPLACE") != "REPLACE"):
+        return None
+    for pb in S.pose.bones:
+        b = pb.bone
+        if (any(not c.mute for c in pb.constraints) or pb.rotation_mode == "AXIS_ANGLE"
+                or not b.use_inherit_rotation or b.inherit_scale != "FULL" or not b.use_local_location):
+            return None
+    curves = {}
+    for fc in _slot_fcurves(S):
+        if not fc.mute:
+            curves[(fc.data_path, fc.array_index)] = fc
+    order = []
+
+    def walk(b):
+        order.append(b)
+        for c in b.children:
+            walk(c)
+    for b in S.data.bones:
+        if b.parent is None:
+            walk(b)
+    chans = []
+    for b in order:
+        pb = S.pose.bones[b.name]
+        quat = pb.rotation_mode == "QUATERNION"
+        rot_path = "rotation_quaternion" if quat else "rotation_euler"
+        spec = []
+        for path, cur in (("location", pb.location), (rot_path, pb.rotation_quaternion if quat
+                                                       else pb.rotation_euler), ("scale", pb.scale)):
+            spec.append([curves.get((f'pose.bones["{b.name}"].{path}', i)) or float(cur[i])
+                         for i in range(len(cur))])
+        rest = (b.parent.matrix_local.inverted() @ b.matrix_local) if b.parent else b.matrix_local.copy()
+        chans.append((b.name, b.parent.name if b.parent else None, rest, quat, pb.rotation_mode, spec))
+
+    def ev(v, f):
+        return v if isinstance(v, float) else v.evaluate(f)
+
+    def at(f):
+        out = {}
+        for name, parent, rest, quat, mode, (loc, rot, scl) in chans:
+            r = [ev(v, f) for v in rot]
+            rot_m = Quaternion(r).normalized() if quat else Euler(r, mode).to_quaternion()
+            basis = Matrix.LocRotScale(Vector([ev(v, f) for v in loc]), rot_m,
+                                       Vector([ev(v, f) for v in scl]))
+            out[name] = (out[parent] @ rest if parent else rest) @ basis
+        return out
+    return at
+
+
+def _rot_close(m4, q, tol=1e-5):
+    """True when the rotation of the 4x4 matrix m4 equals the quaternion q (entry-wise)."""
+    a, b = m4.to_3x3().normalized(), q.to_matrix()
+    return all(abs(a[i][j] - b[i][j]) < tol for i in range(3) for j in range(3))
+
+
+def _control_levels(T, ctrl):
+    """Group the controls so each group only depends on controls in earlier groups.
+
+    A control depends on another when the other is reached by following bone parents and
+    constraint targets through the rig's helper bones (MCH/ORG/DEF). Every group costs one
+    full rig evaluation per frame, so grouping by real dependency (Rigify: 7 groups) instead
+    of by depth in the bone tree (15) halves the evaluations. Falls back to the tree depth
+    when the dependencies form a cycle."""
+    PB, TB = T.pose.bones, T.data.bones
+    names = {c for c, _ in ctrl}
+
+    def reach(c):
+        seen, stack = set(), [c]
+        while stack:
+            pb = PB[stack.pop()]
+            nxt = [pb.parent.name] if pb.parent else []
+            for con in pb.constraints:
+                if con.mute:
+                    continue
+                for t in (list(getattr(con, "targets", None) or []) or [con]):
+                    if getattr(t, "target", None) == T and getattr(t, "subtarget", ""):
+                        nxt.append(t.subtarget)
+                if getattr(con, "pole_target", None) == T and getattr(con, "pole_subtarget", ""):
+                    nxt.append(con.pole_subtarget)
+            for x in nxt:
+                if x not in seen and x in PB:
+                    seen.add(x)
+                    stack.append(x)
+        return seen
+    deps = {c: (reach(c) & names) - {c} for c in names}
+    lvl = {c: 0 for c in names}
+    for _ in range(len(names) + 1):
+        new = {c: max((lvl[d] + 1 for d in deps[c]), default=0) for c in names}
+        if new == lvl:
+            break
+        lvl = new
+    else:                                       # cycle: order by depth in the bone tree
+        def depth(n):
+            b, d = TB[n], 0
+            while b.parent:
+                b, d = b.parent, d + 1
+            return d
+        lvl = {c: depth(c) for c in names}
+    groups = {}
+    for c, o in ctrl:
+        groups.setdefault(lvl[c], []).append((c, o))
+    return [groups[d] for d in sorted(groups)]
+
+
 def bake_controls(T, prof, mats, write, cfg, progress=None):
     """Key the FK controls of a control rig (Rigify, Mixamo Rig) so the bones they drive follow
     the solved rotations in `mats` ([(armature-space 3x3 per solved bone, hip position)] per
@@ -1102,7 +1333,8 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
 
     Each control gets its driven bone's rotation from rest, applied in armature space; the rig
     itself (MCH chains, constraints, follow options) is evaluated by Blender, so every control
-    is set after its parents, twice per frame. The root control's pivot need not be the
+    is set after the controls it depends on (one rig evaluation per level), with a second
+    pass only on frames where a control is not exact after the first. The root control's pivot need not be the
     pelvis (Rigify hangs it below the torso pivot), so the root control is then moved until
     the solved hip bone sits on the solved hip position."""
     vl = bpy.context.view_layer
@@ -1112,15 +1344,7 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
     hip = prof["hip"]
     root = prof["root_ctrl"]
 
-    def depth(n):
-        b, d = TB[n], 0
-        while b.parent:
-            b, d = b.parent, d + 1
-        return d
-    levels = {}
-    for c, o in ctrl:
-        levels.setdefault(depth(c), []).append((c, o))
-    levels = [levels[d] for d in sorted(levels)]
+    levels = _control_levels(T, ctrl)
 
     fk = []
     for n, prop, value in prof["fk_switch"]:    # switch the limbs to FK
@@ -1148,17 +1372,26 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
         for n, mb in kept.items():
             PB[n].matrix_basis = mb
         prev = {}
+        offset = Vector()                       # root correction of the previous frame
+        updates = second = 0
         for i, (W, hip_pos) in enumerate(mats):
             D = {o: W[o] @ orest_inv[o] for o in orest_inv}
             Rt = (D[hip] @ crest[root]).to_quaternion()
-            t_loc = t_rest + (hip_pos - h_rest)
-            for _ in range(2):
+            want = {c: (D[o] @ crest[c]).to_quaternion() for c, o in ctrl}
+            t_loc = t_rest + (hip_pos - h_rest) + offset
+            for p_ in range(2):
                 for grp in levels:
                     for c, o in grp:
                         pb = PB[c]
                         loc = t_loc if c == root else pb.matrix.translation.copy()
-                        pb.matrix = Matrix.LocRotScale(loc, (D[o] @ crest[c]).to_quaternion(), None)
+                        pb.matrix = Matrix.LocRotScale(loc, want[c], None)
                     vl.update()
+                    updates += 1
+                # A second pass only matters when a control moved after it was set (a
+                # dependency the level order missed); skip it when every control is exact.
+                if p_ == 0 and all(_rot_close(PB[c].matrix, want[c]) for c in names):
+                    break
+                second += p_ == 0
             for _ in range(4):
                 e = org.head - hip_pos
                 if e.length < tol:
@@ -1166,6 +1399,8 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
                 t_loc = t_loc - e
                 torso.matrix = Matrix.LocRotScale(t_loc, Rt, None)
                 vl.update()
+                updates += 1
+            offset = t_loc - (t_rest + (hip_pos - h_rest))
             for c in names:
                 pb = PB[c]
                 if pb.rotation_mode == "QUATERNION":
@@ -1193,7 +1428,9 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
             write(f'pose.bones["{c}"].{path}', j, [v[j] for v in vals[c]], c)
     for j in range(3):
         write(f'pose.bones["{root}"].location', j, [v[j] for v in tloc], root)
-    out = {"controls keyed": len(names)}
+    out = {"controls keyed": len(names),
+           "rig updates": f"{updates / max(len(mats), 1):.1f}/frame ({len(levels)} levels, "
+                          f"2nd pass on {second} frames)"}
     if fk:
         out["limbs"] = f"FK ({fk[0]})"
     return out
@@ -1237,6 +1474,13 @@ def retarget(S, T, prof, cfg, progress=None):
     # rest pitch and add only the source's rotation from its rest.
     if cfg.get("foot_mode", "REST") == "REST":
         spine_rest |= set(prof.get("feet", []))
+    # Legs: the RGB MoCap knee joints sit wider than the hip and ankle joints, so its rest legs
+    # bow 9-14 deg at the knee seen from the front, while CC3, Mixamo and Rigify legs are
+    # straight. Copying the thigh and shin directions bends the target leg into that bow, so
+    # by default thighs and shins keep the target's rest line and add only the source's
+    # rotation from its rest.
+    if cfg.get("leg_mode", "REST") == "REST":
+        spine_rest |= {n for lg in prof["legs"] for n in lg[1:3]}
 
     align = {}
     for s, t, sc, tc in M:
@@ -1328,6 +1572,16 @@ def retarget(S, T, prof, cfg, progress=None):
     foot_src = [n for s, *_ in legs for n in (f"{s}Foot", f"{s}ToeBase")]
     frame_before = sc.frame_current
 
+    # Source poses: read from the F-curves when possible, else let Blender evaluate the frame.
+    direct = direct_poses(S)
+    src_names = {s for s, _, _, _ in M} | {"Hips"}
+
+    def source_at(f):
+        if direct is not None:
+            return direct(f)
+        sc.frame_set(f)
+        return {s: S.pose.bones[s].matrix.copy() for s in src_names}
+
     # Facing: the video's camera decides which way the person faces, so the hips can face
     # far from the rig's forward. "Rig" turns the whole source motion (poses and travel)
     # around the vertical through the start hip position so the hips face the rest forward,
@@ -1340,8 +1594,7 @@ def retarget(S, T, prof, cfg, progress=None):
         cx = cy = 0.0
         pivot = None
         for f in (frames[:1] if facing == "START" else frames):
-            sc.frame_set(f)
-            hm = S.pose.bones["Hips"].matrix
+            hm = source_at(f)["Hips"]
             if pivot is None:
                 pivot = hm.translation.copy()
             fw = hm.to_3x3() @ hip_inv @ fwd0
@@ -1353,11 +1606,17 @@ def retarget(S, T, prof, cfg, progress=None):
         turn = (Matrix.Translation(pivot) @ Matrix.Rotation(-yaw, 4, up_s)
                 @ Matrix.Translation(-pivot))
 
+    # Finger limits: hand tracking sometimes bends a knuckle far past what a hand can do
+    # (e.g. 135 deg); keep every finger joint inside a natural range.
+    flim = finger_limiter(TB, prof) if cfg.get("finger_limits", True) else {}
+    limited, limited_frames = 0, 0
+
     # ---------------- pass 1: FK retarget
     F = []
     for i, f in enumerate(frames):
-        sc.frame_set(f)
-        spose = {s: turn @ S.pose.bones[s].matrix for s, _, _, _ in M}
+        hit = False
+        sp = source_at(f)
+        spose = {s: turn @ sp[s] for s, _, _, _ in M}
         Mw, L = {}, {}
         hip_loc = Vector()
         for n in order:
@@ -1374,6 +1633,11 @@ def retarget(S, T, prof, cfg, progress=None):
                     ax = d.cross(u)
                     if ax.length > 1e-6:
                         desired = Matrix.Rotation(clav_lift[n], 3, ax.normalized()) @ desired
+                if n in flim:
+                    desired, clamped = limit_finger(desired, n, flim, Mw)
+                    if clamped:
+                        limited += 1
+                        hit = True
                 q =(base.to_3x3().inverted() @ desired).to_quaternion().normalized()
                 tl = Vector()
                 if n == hip_t:
@@ -1386,12 +1650,16 @@ def retarget(S, T, prof, cfg, progress=None):
                 L[n] = q
             else:
                 Mw[n] = base @ U[n]
+        limited_frames += hit
         F.append(dict(L=L, hip=hip_loc, Mw={n: Mw[n].copy() for n in keep_mw},
                       sh={n: spose[n].translation.dot(up_s) for n in foot_src}))
         if progress:
             progress((0.3 if rigify else 0.8) * (i + 1) / len(frames))
 
     stats = dict(rig=prof["label"], frames=f"{f0}-{f1}", bones=len(M), root_scale=round(k, 4))
+    stats["source read"] = "F-curves" if direct is not None else "scene frames"
+    if flim:
+        stats["finger limits"] = f"{limited} joints on {limited_frames} frames"
     if facing != "SOURCE":
         stats["facing"] = f"turned {math.degrees(-yaw):+.1f} deg to the rig"
     if clav_lift:
@@ -1619,6 +1887,15 @@ class RGBRT_Props(PropertyGroup):
         ("REST", "Match Rest", "Keep the target's rest spine curve and add the source bending "
                                "(avoids a kinked back from the different joint spacing)"),
         ("DIRECTION", "Match Direction", "Copy each source spine segment's direction as is")))
+    leg_mode: EnumProperty(name="Legs", default="REST", items=(
+        ("REST", "Match Rest", "Keep the target's straight rest legs and add the source leg "
+                               "movement (avoids bowed legs: the source knees sit wider than "
+                               "its hips and ankles)"),
+        ("DIRECTION", "Match Direction", "Copy each source thigh and shin direction as is")))
+    finger_limits: BoolProperty(name="Finger Limits", default=True,
+                                description="Keep finger joints inside natural ranges when the hand "
+                                            "tracking bends them too far (knuckle 90, middle 110, tip 80 "
+                                            "deg); the extra curl moves to the next joint")
     foot_mode: EnumProperty(name="Feet", default="REST", items=(
         ("REST", "Match Rest", "Keep the target's rest foot and toe pitch and add the source "
                                "movement (keeps feet flat when the rest feet are angled differently)"),
@@ -1711,7 +1988,7 @@ class RGBRT_OT_retarget(Operator):
         cfg = {k: getattr(p, k) for k in (
             "action_name", "root_motion", "facing", "use_source_range", "frame_start", "frame_end",
             "foot_fix", "plant_on", "plant_off", "smooth", "twist", "upper_1", "upper_2",
-            "lower_1", "lower_2", "spine_mode", "foot_mode", "shoulder_mode", "shoulder_lift", "reset_other",
+            "lower_1", "lower_2", "spine_mode", "leg_mode", "foot_mode", "finger_limits", "shoulder_mode", "shoulder_lift", "reset_other",
             "set_scene_range")}
         wm = context.window_manager
         wm.progress_begin(0, 100)
@@ -1864,7 +2141,7 @@ class RGBRT_PT_shoulders(Panel):
     bl_region_type = "UI"
     bl_category = "RGB MoCap"
     bl_parent_id = "RGBRT_PT_main"
-    bl_label = "Spine, Shoulders & Feet"
+    bl_label = "Body Parts"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
@@ -1875,7 +2152,10 @@ class RGBRT_PT_shoulders(Panel):
         col.prop(p, "shoulder_mode", text="Shoulders")
         col.prop(p, "shoulder_lift")
         col.separator()
+        col.prop(p, "leg_mode", text="Legs")
         col.prop(p, "foot_mode", text="Feet")
+        col.separator()
+        col.prop(p, "finger_limits")
 
 
 class RGBRT_PT_options(Panel):
