@@ -1239,7 +1239,29 @@ tracked metadata. The bridge publishes a separate Animation-role `_Face` Subject
 with the canonical capitalized ARKit names, BodySubject metadata and matching
 provider identity, and repeats paused expressions. Remove it when unavailable;
 body FaceAvailable metadata distinguishes no sample from a stale connection.
-Keep the default body-only packet and Blender protocol unchanged.
+Keep the default body-only packet unchanged.
+
+### Blender face stream contract
+
+The Blender face stream is optional (Stream tab **Stream face**, CLI
+`stream --target blender --face`) and opt-in on both sides. With face on, the
+`R` declaration adds `face=1` and `face_channels` (mocap.face_data.CHANNELS
+order, mirrored as bone_stream.FACE_CHANNELS). Only after the add-on sends `W`
+does the sender add an `E` packet (`<QH` sequence and count, then `<I` slot and
+52 `<f` values per person with face data) just before the `S` snapshot with the
+same sequence, and append 52 values to each bake frame (`H` gets `face=52`).
+Never send `E` or face bake data to a client that has not sent `W`: add-ons up
+to 1.10 reject unknown packets. With face off, the protocol is byte-identical to
+the bones-only stream. Face values come from the same resolve path as Unreal
+(held samples, clipped to 0..1); people without data are omitted and Blender
+rests them at 0. The add-on stores values as object properties on the stream
+armature; Link Face adds single-variable drivers named `rgbmocap_face` and
+never replaces other drivers. A shape key whose own driver reads one armature
+control linearly (TRANSFORMS, LOC_X/Y/Z, Transform Space, optional SINGLE_PROP
+strength multiplier, as in the CC Rigify face rig) is reached by driving that
+control's location instead (`rgbmocap_face`, `rgbmocap_face_N` terms of value x
+offset). New driver F-curves are stripped of modifiers and Blender 5 default
+keys, whose Bezier lookup flattens values below about 1e-4.
 
 RGB MoCap Connect has per-source Face switches for MetaHuman targets. Scope
 the switch to MetaHuman connections even when the same source drives a mannequin.

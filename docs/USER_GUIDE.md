@@ -241,6 +241,9 @@ the facial data even when **Track Face** is off.
 
 For a People scene, check the people to track. MAMMA and PromptHMR use the
 saved actor motion and camera to locate each face in the primary camera.
+Close-ups work too: when a person's box is only a head, the face is searched
+in the whole box. Face data from before this version shows as out of date;
+run **Track Face** again.
 The landmarks follow the visible source mesh for each person, including
 SMPL-X, SMPL-H and SOMA.
 Use **Face Overlay** next to **Bone Overlay** in the 3D Viewport header to
@@ -295,7 +298,7 @@ the exported body animation for head motion.
 
 ### Face streaming to MetaHuman
 
-Saved Track Face data can accompany each checked Unreal Live Link person. Enable **Face** on that source row in the separately installed RGB MoCap Connect plugin. No capture is started by streaming. Missing detections hold the last expression; missing face data do not block body motion. See [face streaming setup and limitations](UNREAL_LIVE_LINK.md#optional-metahuman-face-streaming).
+Saved Track Face data can accompany each checked Unreal Live Link person. Enable **Face** on that source row in the separately installed RGB MoCap Connect plugin. No capture is started by streaming. Missing detections hold the last expression; missing face data do not block body motion. See [face streaming setup and limitations](UNREAL_LIVE_LINK.md#optional-metahuman-face-streaming). To drive a character's shape keys in Blender, see [Stream the face to Blender](#stream-the-face-to-blender).
 
 
 ### Set a neutral face
@@ -1246,6 +1249,22 @@ The add-on receives live bone poses, including root motion, with each person's r
 Use **Clean** in Object Mode to review and remove inactive stream rigs in the current scene. While connected, checked people keep their rigs through gaps in their takes. Clean also preserves rigs referenced by other Blender objects, shared rigs, and completed bakes. After disconnecting, all otherwise eligible inactive stream rigs can be removed. Blender asks before removing them and requires a new confirmation if the connection, scene, or view layer changes.
 
 Use **Bake** in Object Mode to save all recorded frames for the active streaming armature as a new Blender Action. If only one armature is streaming, Bake uses it automatically. The action includes root motion and uses the existing Blender scene FPS. Gaps between takes hold the previous pose until the next recorded frame. RGB MoCap can bake up to 36,000 timeline frames. After success, the app unchecks that person and the armature becomes a regular Blender object. Other people remain connected. Save the Blender file to keep the action. Use matching versions of RGB MoCap and the add-on for all controls.
+
+### Stream the face to Blender
+
+Saved **Track Face** results can go with each streamed person. Face streaming needs add-on 1.11 or later; earlier add-ons keep receiving bones only.
+
+1. In RGB MoCap's **Stream** tab, choose **Blender** and turn on **Stream face**. The app remembers the choice. Streaming never starts face capture, so run **Track Face** first. A person without face data at the current frame gets a neutral face.
+2. In Blender, each streamed armature gets 52 face values with ARKit names, from 0 to 1. They appear under **Object Properties > Custom Properties**.
+3. Select the character's face meshes, for example the head, teeth and eyes. In **RGB MoCap Bone Stream > Face**, **Face Source** chooses the stream armature. When it is empty, the add-on uses the active or only one. Click **Link Face**.
+
+**Link Face** drives each selected mesh's shape keys whose names match ARKit names. It ignores capitals, separators, word order, `Left`/`Right` written as `_L`/`_R`, and prefixes such as `A38_` (Character Creator ARKit expressions) or `blendShape1.`. The panel shows how many matched, and the Info log lists face values with no shape key. Shape keys already driven by something else are not changed.
+
+When a face rig drives the shape keys, as on Character Creator characters with the Rigify face rig (for example `CC3_Base_Plus_Rigify`), **Link Face** drives that rig's face controls instead, and the panel shows how many controls it drives. The rig's own drivers stay as they are, and the jaw and eye controls also move the jaw and eye bones. Where one control serves two opposite expressions, such as eye look up and down or blink and wide, the character shows their net result. **Unlink** removes only the Link Face drivers and rests those shape keys and controls at 0.
+
+With **Stream face** on, **Bake** also keys the face values on the armature, so the linked face plays with the baked motion. Select the linked meshes and click **Bake Face**. It copies the baked face into each mesh's own shape key Action, keys driven face rig controls in the rig's current Action, and removes the Link Face drivers. The character then no longer needs the stream armature, for example before you delete it or export the character. An existing shape key Action is kept with a fake user. Bake Face replaces earlier keys on those face controls.
+
+The character needs ARKit-style shape keys, as on Ready Player Me and Avaturn characters, Character Creator characters exported with ARKit expressions, or meshes prepared with tools such as Faceit. Character Creator's standard expressions match only partly, and Mixamo characters have no face shape keys. `tongueOut` stays at 0 because Track Face does not detect the tongue. **Retarget** moves the body only. The face stays linked to the stream armature until you bake it to shape keys.
 
 ### Retarget baked motion to CC3, Mixamo or Rigify
 

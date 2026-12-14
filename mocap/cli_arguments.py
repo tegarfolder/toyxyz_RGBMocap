@@ -108,5 +108,5 @@ def option_parsers(commands, models, take_flags):
     stream.add_argument('--wait', type=float, default=2., help='Seconds for the receiver to connect.')
     stream.add_argument('--seconds', type=float, help='Optional time limit, including for loops.')
     stream.add_argument('--loop', action='store_true')
-    stream.add_argument('--face', action='store_true', help='Send tracked face curves to Unreal.')
+    stream.add_argument('--face', action='store_true', help='Also send tracked face curves (Blender needs add-on 1.11 or later).')
     json_option(stream)

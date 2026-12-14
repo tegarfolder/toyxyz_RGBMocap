@@ -17,6 +17,17 @@ PORT = 49168
 LIMIT = 1024 * 1024
 MAX_ACTORS = 128
 MAX_BAKE_FRAMES = 36000
+# ARKit order of mocap.face_data.CHANNELS; kept here so the transport needs no face imports.
+FACE_CHANNELS = tuple('''
+browDownLeft browDownRight browInnerUp browOuterUpLeft browOuterUpRight cheekPuff cheekSquintLeft
+cheekSquintRight eyeBlinkLeft eyeBlinkRight eyeLookDownLeft eyeLookDownRight eyeLookInLeft eyeLookInRight
+eyeLookOutLeft eyeLookOutRight eyeLookUpLeft eyeLookUpRight eyeSquintLeft eyeSquintRight eyeWideLeft
+eyeWideRight jawForward jawLeft jawOpen jawRight mouthClose mouthDimpleLeft mouthDimpleRight
+mouthFrownLeft mouthFrownRight mouthFunnel mouthLeft mouthLowerDownLeft mouthLowerDownRight
+mouthPressLeft mouthPressRight mouthPucker mouthRight mouthRollLower mouthRollUpper mouthShrugLower
+mouthShrugUpper mouthSmileLeft mouthSmileRight mouthStretchLeft mouthStretchRight mouthUpperUpLeft
+mouthUpperUpRight noseSneerLeft noseSneerRight tongueOut'''.split())
+FACE_VALUES = struct.Struct(f'<{len(FACE_CHANNELS)}f')
 Y_TO_Z = np.array(((1, 0, 0), (0, 0, -1), (0, 1, 0)), dtype=np.float32)
 
 
@@ -79,15 +90,40 @@ def packet(tag, payload):
     return struct.pack('<I', size) + tag + payload
 
 
-def bake_packets(plan, stopping):
-    """Read recorded frames in bounded chunks on the sender thread."""
+def face_bytes(values):
+    values = np.asarray(values, dtype=np.float32)
+    if values.shape != (len(FACE_CHANNELS),) or not np.isfinite(values).all():
+        raise ValueError('Invalid face values.')
+    return FACE_VALUES.pack(*np.clip(values, 0., 1.).tolist())
+
+
+NEUTRAL_FACE = bytes(FACE_VALUES.size)
+
+
+def face_packet(sequence, actors, faces, slots):
+    """Face values for the snapshot with the same sequence, sent just before it.
+    People without face data at this frame are left out and go neutral in Blender."""
+    entries = [struct.pack('<I', slots[actor]) + face_bytes(faces[actor]['values'])
+               for actor, *_ in actors if actor in faces]
+    return packet(b'E', struct.pack('<QH', sequence, len(entries)) + b''.join(entries))
+
+
+def bake_packets(plan, stopping, face=False):
+    """Read recorded frames in bounded chunks on the sender thread.
+
+    With face, each frame also carries the face values of its take (neutral where
+    the take has no face data), matching the face=1 rig declaration."""
     if isinstance(plan, str):
         yield packet(b'F', plan.encode('utf-8'))
         return
     actor, key, fps, origin, count, spans, starts, preferred = plan
     current_source = frames = None
+    current_span = face_values = None
     block = []
-    yield packet(b'H', json.dumps(dict(actor=actor, rig=key, fps=fps, frames=count)).encode('utf-8'))
+    header = dict(actor=actor, rig=key, fps=fps, frames=count)
+    if face:
+        header['face'] = len(FACE_CHANNELS)
+    yield packet(b'H', json.dumps(header).encode('utf-8'))
     for index in range(count):
         if stopping.is_set():
             return
@@ -98,15 +134,22 @@ def bake_packets(plan, stopping):
             span = preferred
         if span is None:
             continue
-        _, _, start, rate, source, rig, transform = span
+        start, rate, source, rig, transform = span[2:7]
         if source is not current_source:
             frames = source if isinstance(source, np.ndarray) else np.load(
                 source, mmap_mode='r', allow_pickle=False)
             current_source = source
+        if face and span is not current_span:
+            # Held samples for the whole take, as in the live stream and the Unreal bake.
+            take_face = span[7] if len(span) > 7 else None
+            face_values = take_face.samples(len(frames)) if take_face is not None else None
+            current_span = span
         frame = int(np.floor((seconds - start) * rate + 1e-6))
         if 0 <= frame < len(frames):
             block.extend((struct.pack('<I', index), rig.pose(frames[frame], transform)))
-        if len(block) == 16:
+            if face:
+                block.append(face_bytes(face_values[frame]) if face_values is not None else NEUTRAL_FACE)
+        if len(block) >= 16:
             yield packet(b'D', b''.join(block))
             block.clear()
     if block:
@@ -125,7 +168,7 @@ class BoneStream:
         except OSError:
             self.listener.close()
             raise
-        self.latest = (), None, None
+        self.latest = (), None, None, None
         self.changed = Event()
         self.stopping = Event()
         self.connected = False
@@ -136,8 +179,9 @@ class BoneStream:
         self.thread = Thread(target=self._serve, name='Blender bone stream', daemon=True)
         self.thread.start()
 
-    def publish(self, actors, selected, *, fps=None):
-        self.latest = actors, selected, fps
+    def publish(self, actors, selected, *, faces=None, fps=None):
+        """faces=None streams bones only; a dict (actor -> {'values': 52 floats}) offers face."""
+        self.latest = actors, selected, fps, faces
         self.changed.set()
 
     def error(self):
@@ -185,17 +229,18 @@ class BoneStream:
         incoming = bytearray()
         baking = None
         include_selection = False
+        include_face = False
         while not self.stopping.is_set():
             self.changed.clear()
             snapshot = self.latest
             if snapshot is not last:
-                actors, selected, fps = snapshot
+                actors, selected, fps, faces = snapshot
                 # Drop declarations for inactive actors. A returning actor can
                 # declare its rig again and Blender resolves its persistent ID.
                 known = {actor: known[actor] for actor, *_ in actors if actor in known}
                 parts = [struct.pack('<QH', sequence, len(actors))]
                 for actor, name, rig, frame, world, transform in actors:
-                    entry = (name, rig.key, fps)
+                    entry = (name, rig.key, fps, faces is not None)
                     if actor not in known or known[actor][0] != entry:
                         occupied = {slot for _, slot in known.values()}
                         slot = known[actor][1] if actor in known else next(
@@ -204,10 +249,17 @@ class BoneStream:
                                       bake=1, selection=1)
                         if fps is not None:
                             schema['fps_num'], schema['fps_den'] = fps.numerator, fps.denominator
+                        if faces is not None:
+                            # Blender opts in with W before any E packet or face bake data is sent.
+                            schema['face'] = 1
+                            schema['face_channels'] = FACE_CHANNELS
                         client.sendall(packet(b'R', json.dumps(schema, ensure_ascii=False,
                                                                separators=(',', ':')).encode('utf-8')))
                         known[actor] = entry, slot
                     parts.extend((struct.pack('<II', known[actor][1], frame), rig.pose(world, transform)))
+                if include_face and faces is not None:
+                    client.sendall(face_packet(sequence, actors, faces,
+                                               {actor: slot for actor, (_, slot) in known.items()}))
                 if include_selection and selected is not None:
                     # Selection is independent of the poses present at this time.
                     parts.append(struct.pack('<H', len(selected)))
@@ -220,7 +272,8 @@ class BoneStream:
                 self.bake_reply = None
                 connection, plan = reply
                 if connection == self.connection:
-                    baking = bake_packets(plan, self.stopping)
+                    baking = bake_packets(plan, self.stopping,
+                                          face=include_face and self.latest[3] is not None)
             if baking is not None:
                 try:
                     chunk = next(baking, None)
@@ -243,6 +296,12 @@ class BoneStream:
                     if kind == ord('V'):
                         if not include_selection:
                             include_selection = True
+                            last = None
+                        del incoming[0]
+                        continue
+                    if kind == ord('W'):
+                        if not include_face:
+                            include_face = True
                             last = None
                         del incoming[0]
                         continue

@@ -122,13 +122,16 @@ Camera centers, body motion, and the source camera files stay unchanged.
 .\RGBMoCapCLI.cmd character "D:\projects\walk" --model flowhmr --asset "D:\rigs\character.fbx" --output "D:\out\character.fbx"
 .\RGBMoCapCLI.cmd reference-fbx "D:\projects\walk" --model flowhmr --output "D:\out\reference.fbx"
 .\RGBMoCapCLI.cmd stream "D:\projects\walk" --model flowhmr --target unreal --face --wait 15 --loop
+.\RGBMoCapCLI.cmd stream "D:\projects\walk" --model flowhmr --target blender --face --wait 15 --loop
 ```
 
 - `face inspect` reports tracking coverage. Frame numbers for `face neutral`
   start at 1. `face reset-neutral` clears the selected person's neutral frame.
   `export --face txt` or `export --face livelink_csv` adds facial data to the
   export. Facial export and Unreal streaming use smoothed curves by
-  default. `export --raw-face` selects raw curves. The export result lists
+  default. `stream --face` also works with `--target blender` and needs the
+  Blender add-on 1.11 or later. Link Face in Blender drives the character's
+  shape keys. `export --raw-face` selects raw curves. The export result lists
   face files and reports any face-export errors alongside saved body files.
 - `character` retargets one take to an FBX, VRM or PMX character. The output
   extension selects FBX or, for a PMX character, VMD. For VMD, use

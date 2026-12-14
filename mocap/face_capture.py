@@ -22,6 +22,19 @@ def crop(image, box, cv2, np):
     return patch, (left,top,side,side)
 
 
+def whole(image, box, cv2, np):
+    """A square crop around the entire person box, for close-ups whose box is only a head."""
+    x1,y1,x2,y2 = box
+    side = round(max(64, 1.1*max(x2-x1,y2-y1)))
+    left,top = np.rint(np.array(((x1+x2)/2,(y1+y2)/2))-side/2).astype(int)
+    h,w = image.shape[:2]
+    a,b,c,d = max(0,left),max(0,top),min(w,left+side),min(h,top+side)
+    if c<=a or d<=b:
+        return None, None
+    patch = cv2.copyMakeBorder(image[b:d,a:c],b-top,top+side-d,a-left,left+side-c,cv2.BORDER_REPLICATE)
+    return patch, (left,top,side,side)
+
+
 def read_face(patch, placement, detect, mp, cv2, np):
     if patch is None:
         return None
@@ -75,18 +88,22 @@ def find_unboxed(image, previous, stream, scout, timestamp, mp, cv2, np):
     return max(found,key=lambda pair:pair[0])[1] if found else None
 
 
-def belongs(nose, own, others, np):
+def belongs(nose, own, others, np, close=False):
+    """Whether a face is this person's: its nose in the head part of the person box, or for a
+    close-up (close) anywhere in the box, and no nearer another person's head."""
     if own is None:
         return True
     x,y = nose[:2]
     x1,y1,x2,y2 = own
     width,height = x2-x1,y2-y1
-    if not (x1-.08*width<=x<=x2+.08*width and y1-.1*height<=y<=y1+.38*height):
+    bottom = y2+.05*height if close else y1+.38*height
+    if not (x1-.08*width<=x<=x2+.08*width and y1-.1*height<=y<=bottom):
         return False
+    head = .5 if close else .11
 
     def distance(box):
         a,b,c,d=box
-        return np.hypot(x-(a+c)/2,y-(b+.11*(d-b)))
+        return np.hypot(x-(a+c)/2,y-(b+head*(d-b)))
     return all(distance(own)<=distance(other)+.07*height for other in others)
 
 
@@ -157,12 +174,15 @@ def capture(project, requested, emit):
     channels=CHANNELS
     with ExitStack() as stack:
         predict = [stack.enter_context(task.FaceLandmarker.create_from_options(options)) for _ in actors]
-        scout = None
         latest = {}
-        if any(actor not in boxes for actor in actors):
-            still = task.FaceLandmarkerOptions(base_options=options.base_options,
-                       running_mode=task.RunningMode.IMAGE,num_faces=1,output_face_blendshapes=True)
-            scout=stack.enter_context(task.FaceLandmarker.create_from_options(still))
+        # Still-image detection searches source crops for unboxed people and tries the other
+        # crop of a boxed person, since a video landmarker takes one image per frame.
+        still = task.FaceLandmarkerOptions(base_options=options.base_options,
+                   running_mode=task.RunningMode.IMAGE,num_faces=1,output_face_blendshapes=True)
+        scout=stack.enter_context(task.FaceLandmarker.create_from_options(still))
+        # Whether each person's face was last found in a crop of the whole box (a close-up,
+        # whose box is only a head) instead of the head part of a body box.
+        close = {}
         reader=cv2.VideoCapture(str(media))
         stack.callback(reader.release)
         for frame in range(count):
@@ -177,19 +197,28 @@ def capture(project, requested, emit):
                     continue
                 own=available.get(actor)
                 timestamp=round(frame*1000/fps)
+                others=[v for k,v in available.items() if k!=actor]
                 if own is None:
                     result=find_unboxed(image,latest.get(actor),predict[slot],scout,timestamp,mp,cv2,np)
                 else:
-                    patch, placement=crop(image,own,cv2,np)
-                    result=read_face(patch,placement,lambda rgb:predict[slot].detect_for_video(rgb,timestamp),
-                                     mp,cv2,np)
+                    result=None
+                    wide=close.get(actor,False)
+                    for detect in (lambda rgb:predict[slot].detect_for_video(rgb,timestamp),
+                                   scout.detect):
+                        patch, placement=(whole if wide else crop)(image,own,cv2,np)
+                        found=read_face(patch,placement,detect,mp,cv2,np)
+                        if found is not None and belongs(found[0][1],own,others,np,wide):
+                            result=found
+                            close[actor]=wide
+                            break
+                        wide=not wide
                 if result is None:
                     continue
                 raw, blendshapes=result
                 if own is None:
                     latest[actor]=(raw[1,:2],np.ptp(raw[:468,0]))
-                if not belongs(raw[1],own,[v for k,v in available.items() if k!=actor],np):
-                    continue
+                    if not belongs(raw[1],own,others,np):
+                        continue
                 scores={item.category_name:item.score for item in blendshapes}
                 neutral=scores.pop('_neutral',None)
                 scores['tongueOut']=0.
