@@ -8,6 +8,7 @@ from runtime_support import cache_dependency_files,prepared_lock,sha
 from session_lock import app_lock
 from team_install import LIST as TEAM_LIST,TEAM,choose,installed,team_lock
 from git_transaction import begin,promote,recover,store
+from windows_certificates import prepare as prepare_certificates
 from runtime_verification import reuse as reuse_verification,save as save_verification,inventory as runtime_inventory
 
 CONTRACTS={'lock_sha256':'installer/runtime-lock.json','registry_sha256':'mocap/runtime_registry.py',
@@ -17,7 +18,7 @@ def source_snapshot():
     names=[*CONTRACTS.values(),'installer/engine.py','installer/verify_runtime.py',
            'tools/runtime_support.py','tools/git_managed_install.py','tools/runtime_verification.py',
            'tools/stage_assets.py','tools/support_components.py','tools/pinned_download.py',
-           'tools/team_install.py',TEAM_LIST]
+           'tools/team_install.py','tools/windows_certificates.py',TEAM_LIST]
     names.extend(p.relative_to(ROOT).as_posix() for p in (ROOT/'installer/runtime_sources').rglob('*') if p.is_file() and p.suffix not in ('.pyc','.pyo'))
     return {name:sha(ROOT/name) for name in names}
 
@@ -60,6 +61,10 @@ def setup():
             raise OSError('Insufficient free space for the runtime installation.')
         support_path=ROOT/'installer/git-support-lock.json'
         support=json.loads(support_path.read_text(encoding='utf8'))
+        assets=[] if args.assets_root else json.loads((ROOT/'installer/external-assets.json').read_text(encoding='utf8'))['files']
+        prepare_certificates([p.get('url') for g in lock['groups'] for p in g['packages']]
+                             +[support[name]['url'] for name in ('blender','ffmpeg')]
+                             +[url for row in assets for url in row.get('urls',[])])
         roots={'runtime_character','tools/bin','third_party/KimodoMotionCorrection/bin'}
         state_file=folder/'git-runtime-state.json'
         try:
