@@ -447,6 +447,14 @@ and final size/SHA-256 checks remain required. Permanent errors are reported
 without an endless retry loop. Completed model/project files are not part of
 this repair work.
 
+A new Windows PC may not have every public root certificate yet, which Python
+reports as `CERTIFICATE_VERIFY_FAILED ... unable to get local issuer certificate`.
+`install.cmd` and `install_team.cmd` detect this, ask Windows to validate the
+download site (which installs the missing root) and check it again. Certificate
+checks stay on. If a site is still rejected, check the Windows date and time, run
+Windows Update, and check whether antivirus, a proxy or a company policy inspects
+HTTPS or blocks automatic root certificate updates. Then rerun the installer.
+
 On the tested PC, a separate-folder first install took about 10 min 32 sec with
 previously verified package downloads reused; Blender and FFmpeg were downloaded.
 A subsequent code update and runtime verification took about 1 min 55 sec. These
