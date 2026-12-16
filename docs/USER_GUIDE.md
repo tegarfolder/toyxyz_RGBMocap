@@ -409,6 +409,18 @@ support. The bundled setup Python declares it. A shorter installation path
 can still help when another tool has its own path limit.
 See [Microsoft's Windows path length guidance](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation#enable-long-paths-in-windows-10-version-1607-and-later).
 
+### Blank white window on a PC without a monitor
+
+The whole window is drawn through OpenGL. On a PC without a monitor, or in some
+Remote Desktop sessions, Windows can leave OpenGL windows blank. In these two cases
+RGB MoCap tests a small window at startup. If it stays blank, the app uses software
+drawing and says so in the Console. The 3D view is then slower and cannot show body
+meshes or characters, which need OpenGL 4.3. AI processing still uses the graphics card.
+
+For full 3D, connect a monitor or an HDMI/DisplayPort dummy plug to the graphics card,
+not to the motherboard, and restart the app. To force software drawing on any PC, run
+`set QT_OPENGL=software` before `RGBMoCap.cmd` in the same Command Prompt.
+
 ### Installation verification and repair
 
 First installation, changed dependencies and missing/changed runtime files still

@@ -30,7 +30,8 @@ def main():
             pass
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QIcon, QSurfaceFormat
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import Qt, QTimer
+    from mocap.display_check import SOFTWARE_NOTICE, needs_software
     from mocap.gui import MainWindow
     from mocap.theme import configure_application, load_appearance
     # QOpenGLWidget's private FBO format does not configure the top-level
@@ -39,10 +40,16 @@ def main():
     surface = QSurfaceFormat.defaultFormat()
     surface.setSwapInterval(0)
     QSurfaceFormat.setDefaultFormat(surface)
+    # An attribute, unlike QT_OPENGL, does not reach worker and export processes.
+    software_drawing = needs_software()
+    if software_drawing:
+        QApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)
     app = QApplication(sys.argv[:1])
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "assets" / "rgbmocap-icon.png")))
     configure_application(app, *load_appearance())
     window = MainWindow(args.video)
+    if software_drawing:
+        window.log.append(SOFTWARE_NOTICE)
     window.bone_overlay.setChecked(args.smoke_bone_overlay=='on' if args.smoke_bone_overlay else args.smoke_render_mode!='raw')
     if args.project:
         window.load_project(args.project)
