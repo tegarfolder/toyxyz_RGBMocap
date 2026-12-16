@@ -450,6 +450,11 @@ and final size/SHA-256 checks remain required. Permanent errors are reported
 without an endless retry loop. Completed model/project files are not part of
 this repair work.
 
+The full setup needs the Microsoft Visual C++ Redistributable (x64), which PyTorch
+loads from Windows. `install.cmd` checks for it before downloading and stops with
+the install command if it is missing. Without it, PyTorch fails with `WinError 126`
+on `c10.dll`; this is not a graphics driver error. The team setup does not need it.
+
 A new Windows PC may not have every public root certificate yet, which Python
 reports as `CERTIFICATE_VERIFY_FAILED ... unable to get local issuer certificate`.
 `install.cmd` and `install_team.cmd` detect this, ask Windows to validate the

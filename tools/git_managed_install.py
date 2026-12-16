@@ -1,6 +1,6 @@
 """Git installer: independent support repair and transaction-safe base promotion."""
 from pathlib import Path
-import argparse,hashlib,importlib.util,json,os,re,shutil,stat,sys,urllib.request,uuid,zipfile
+import argparse,ctypes,hashlib,importlib.util,json,os,re,shutil,stat,sys,urllib.request,uuid,zipfile
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/'tools'))
@@ -28,6 +28,21 @@ def assert_sources(snapshot):
 
 def atomic(path,value):
     temp=path.with_name(path.name+'.partial');temp.write_text(json.dumps(value,indent=2),encoding='utf8');os.replace(temp,path)
+
+def visual_cpp_ready():
+    """Whether Windows has the Visual C++ runtime that PyTorch loads but does not ship."""
+    try:ctypes.WinDLL('msvcp140.dll',winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    except OSError:return False
+    return True
+
+VISUAL_CPP_MISSING='''
+Microsoft Visual C++ Redistributable (x64) is not installed on this PC.
+The AI packages need it, so setup stopped before downloading them.
+
+Install it with this command, or download it from https://aka.ms/vs/17/release/vc_redist.x64.exe
+  winget install --id Microsoft.VCRedist.2015+.x64 --exact --source winget
+
+Then rerun the installer.'''
 
 def setup():
     parser=argparse.ArgumentParser();parser.add_argument('--assets-root',type=Path,default=None)
@@ -59,6 +74,10 @@ def setup():
             # Nothing has changed yet, so an installation that works can still start.
             if not unfinished:pending.unlink()
             raise OSError('Insufficient free space for the runtime installation.')
+        # The team setup has no package that needs it.
+        if profile!=TEAM and not visual_cpp_ready():
+            if not unfinished:pending.unlink()
+            raise SystemExit(VISUAL_CPP_MISSING)
         support_path=ROOT/'installer/git-support-lock.json'
         support=json.loads(support_path.read_text(encoding='utf8'))
         assets=[] if args.assets_root else json.loads((ROOT/'installer/external-assets.json').read_text(encoding='utf8'))['files']
