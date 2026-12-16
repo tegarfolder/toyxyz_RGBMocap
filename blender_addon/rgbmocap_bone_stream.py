@@ -1,21 +1,23 @@
 """RGB MoCap Bone Stream receiver and retargeter for Blender.
 
 Bone Stream: receives the RGB MoCap bone stream and bakes each person into an Action.
+Face: optional ARKit face values on each stream armature, linked to a character's shape keys.
 Retarget: retargets a baked "Person N" armature onto a Reallusion CC3/CC4, Mixamo, Mixamo Rig or Rigify rig.
 Both live in View3D > Sidebar > RGB MoCap.
 """
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 10, 0), 'category': 'Animation',
+    'version': (1, 11, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
-    'description': 'Receive and bake the RGB MoCap bone stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
+    'description': 'Receive and bake the RGB MoCap bone and face stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
 
 from hashlib import sha256
 from array import array
 import json
 import math
+import re
 import socket
 import struct
 import time
@@ -41,6 +43,10 @@ SKELETON = 'rgbmocap_stream_skeleton'
 ACTOR = 'rgbmocap_stream_actor'
 BONE_INDEX = 'rgbmocap_stream_bone_index'
 REGISTRY_PREFIX = 'stream_rig_'
+FACE_CHANNELS = 'rgbmocap_face_channels'
+FACE_VARIABLE = 'rgbmocap_face'
+FACE_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,62}')
+MAX_FACE_CHANNELS = 64
 
 
 def managed_collection(scene):
@@ -76,6 +82,423 @@ def forget_rig(scene, obj):
         key = registry_key(obj[ACTOR], obj[SKELETON])
         if collection.get(key) == obj:
             collection[key] = False
+
+
+# ===================================================================== face
+def schema_face(schema):
+    """The face value names a rig declaration offers, or None for a bones-only stream."""
+    if schema.get('face') != 1:
+        return None
+    names = schema.get('face_channels')
+    if (not isinstance(names, list) or not 1 <= len(names) <= MAX_FACE_CHANNELS
+            or len(set(map(str, names))) != len(names)
+            or not all(isinstance(name, str) and FACE_NAME.fullmatch(name)
+                       and not name.startswith('rgbmocap') for name in names)):
+        raise ValueError('Invalid stream face declaration.')
+    return tuple(names)
+
+
+def face_channels(obj):
+    """Face value names stored on an RGB MoCap armature (empty when it has none)."""
+    try:
+        names = json.loads(obj.get(FACE_CHANNELS, '[]'))
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(names, list):
+        return ()
+    return tuple(name for name in names if isinstance(name, str) and FACE_NAME.fullmatch(name))
+
+
+def setup_face(obj, names):
+    """Create the face properties on a live stream armature, or rest them at neutral
+    when the stream stops sending face."""
+    if names is None:
+        for name in face_channels(obj):
+            if isinstance(obj.get(name), float):
+                obj[name] = 0.0
+        return ()
+    for name in names:
+        if not isinstance(obj.get(name), float):
+            obj[name] = 0.0
+            obj.id_properties_ui(name).update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0,
+                                              description='RGB MoCap face value (ARKit)')
+    stored = json.dumps(list(names))
+    if obj.get(FACE_CHANNELS) != stored:
+        obj[FACE_CHANNELS] = stored
+    return names
+
+
+ARKIT_PREFIX = re.compile(r'^(?:[A-Za-z0-9_]*blend_?shapes?\d*[._]|a\d{1,3}_|arkit[._]?|bs[._])',
+                          re.IGNORECASE)
+
+
+def face_words(name):
+    """'A38_Mouth_Smile_Left', 'blendShape1.mouthSmile_L' and 'mouthSmileLeft' all give
+    ['mouth', 'smile', 'left']."""
+    name = ARKIT_PREFIX.sub('', name)
+    words = [word.lower() for word in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+', name)]
+    return [{'l': 'left', 'r': 'right'}.get(word, word) for word in words]
+
+
+def match_face_keys(channels, key_names):
+    """{face value: shape key name}. Exact names win, then case, separators, L/R and word order
+    are ignored. Each shape key is used once; unmatched values are left out. When several
+    shape keys fit, an ARKit-labelled one wins, such as Character Creator's A14_Eye_Blink_Left
+    over its standard Eye_Blink_L."""
+    rules = (lambda name: name, str.lower, lambda name: tuple(face_words(name)),
+             lambda name: tuple(sorted(face_words(name))))
+    matches, used = {}, set()
+    for rule in rules:
+        index = {}
+        for key_name in sorted(key_names, key=lambda name: not ARKIT_PREFIX.match(name)):
+            if key_name not in used:
+                index.setdefault(rule(key_name), []).append(key_name)
+        for channel in channels:
+            if channel in matches or not face_words(channel):
+                continue
+            found = [name for name in index.get(rule(channel), ()) if name not in used]
+            if found:
+                matches[channel] = found[0]
+                used.add(found[0])
+    return {channel: matches[channel] for channel in channels if channel in matches}
+
+
+def face_key_path(name):
+    return f'key_blocks["{bpy.utils.escape_identifier(name)}"].value'
+
+
+def face_drivers(keys):
+    """Shape key drivers made by Link Face: [(F-curve, source object, face value name)]."""
+    animation = keys.animation_data
+    if animation is None:
+        return []
+    found = []
+    for curve in animation.drivers:
+        variables = curve.driver.variables
+        if len(variables) == 1 and variables[0].name == FACE_VARIABLE:
+            target = variables[0].targets[0]
+            found.append((curve, target.id, target.data_path[2:-2]))
+    return found
+
+
+def face_meshes(context):
+    return [obj for obj in context.selected_objects if obj.type == 'MESH' and obj.data.shape_keys
+            and obj.library is None and obj.data.shape_keys.library is None]
+
+
+def face_sources(scene):
+    return [obj for obj in scene.objects if obj.type == 'ARMATURE' and face_channels(obj)]
+
+
+def face_source(context):
+    props = context.scene.rgbmocap_face
+    if props.source is not None and face_channels(props.source):
+        return props.source
+    active = context.active_object
+    if active is not None and active.type == 'ARMATURE' and face_channels(active):
+        return active
+    sources = face_sources(context.scene)
+    return sources[0] if len(sources) == 1 else None
+
+
+def face_rig_control(curve):
+    """(armature, bone, axis, offset) when a shape key driver reads one face rig control
+    linearly, as Character Creator's Rigify face rig does: KS*(max(0,1.0*V0/0.01535)) with V0
+    the control's Y location. Moving the control by value x offset gives the key that value."""
+    driver = curve.driver
+    variables = list(driver.variables)
+    gain = 1.0
+    if driver.type in {'AVERAGE', 'SUM'} and len(variables) == 1:
+        found = variables[0]
+    elif driver.type == 'SCRIPTED' and variables:
+        expression = driver.expression.replace(' ', '')
+        found = None
+        for variable in variables:
+            match = re.search(rf'(?<![\w.])(?:(-?\d+(?:\.\d+)?)\*)?{re.escape(variable.name)}/(-?\d+(?:\.\d+)?)',
+                              expression) if variable.type == 'TRANSFORMS' else None
+            if match and float(match.group(2)):
+                found = variable
+                gain = float(match.group(1) or 1) / float(match.group(2))
+                break
+        if found is None:
+            return None
+        # Strength multipliers such as KS* (facerig key_strength) scale the control's effect.
+        for variable in variables:
+            if variable.type == 'SINGLE_PROP' and re.search(rf'(?<![\w.]){re.escape(variable.name)}\*', expression):
+                target = variable.targets[0]
+                try:
+                    gain *= float(target.id.path_resolve(target.data_path))
+                except (AttributeError, ValueError, TypeError):
+                    return None
+    else:
+        return None
+    target = found.targets[0]
+    rig = target.id
+    if (found.type != 'TRANSFORMS' or rig is None or getattr(rig, 'type', None) != 'ARMATURE'
+            or target.bone_target not in rig.pose.bones or target.transform_space != 'TRANSFORM_SPACE'
+            or target.transform_type not in {'LOC_X', 'LOC_Y', 'LOC_Z'} or abs(gain) < 1e-9
+            or rig.library is not None):
+        return None
+    return rig, target.bone_target, 'XYZ'.index(target.transform_type[-1]), 1.0 / gain
+
+
+def plain_driver(curve):
+    """Pass the driver value through unchanged. New driver F-curves can come with a Generator
+    modifier or (Blender 5) default (0,0)-(1,1) keys, whose Bezier lookup flattens values below
+    about 0.0001, and face rig controls move by less than that for subtle expressions."""
+    for modifier in list(curve.modifiers):
+        curve.modifiers.remove(modifier)
+    points = curve.keyframe_points
+    while len(points):
+        points.remove(points[-1], fast=True)
+    curve.update()
+
+
+def is_face_driver(curve):
+    variables = curve.driver.variables
+    return len(variables) > 0 and all(variable.name == FACE_VARIABLE or
+                                      variable.name.startswith(FACE_VARIABLE + '_') for variable in variables)
+
+
+def rig_face_drivers(rig):
+    """Face rig control drivers made by Link Face: [(F-curve, [(source, face value, offset)])]."""
+    animation = rig.animation_data
+    if animation is None:
+        return []
+    found = []
+    for curve in animation.drivers:
+        if not curve.data_path.startswith('pose.bones[') or not is_face_driver(curve):
+            continue
+        offsets = dict(re.findall(r'(\w+)\*\(([-+\d.eE]+)\)', curve.driver.expression))
+        terms = [(variable.targets[0].id, variable.targets[0].data_path[2:-2], float(offsets[variable.name]))
+                 for variable in curve.driver.variables if variable.name in offsets]
+        if len(terms) == len(curve.driver.variables):
+            found.append((curve, terms))
+    return found
+
+
+def link_face_rig(source, controls):
+    """Drive face rig controls: each moves by the sum of face value x offset for the face values
+    whose shape keys it drives. Returns (controls driven, controls driven by something else)."""
+    driven, skipped = 0, []
+    for (rig, bone, axis), terms in controls.items():
+        path = f'pose.bones["{bpy.utils.escape_identifier(bone)}"].location'
+        animation = rig.animation_data
+        existing = animation.drivers.find(path, index=axis) if animation is not None else None
+        if existing is not None:
+            if not is_face_driver(existing):
+                skipped.append(f'{bone} {"XYZ"[axis]}')
+                continue
+            rig.driver_remove(path, axis)
+        curve = rig.driver_add(path, axis)
+        plain_driver(curve)
+        driver = curve.driver
+        driver.type = 'SCRIPTED'
+        parts = []
+        for index, (channel, offset) in enumerate(sorted(terms.items())):
+            variable = driver.variables.new()
+            variable.name = FACE_VARIABLE if index == 0 else f'{FACE_VARIABLE}_{index}'
+            variable.type = 'SINGLE_PROP'
+            variable.targets[0].id_type = 'OBJECT'
+            variable.targets[0].id = source
+            variable.targets[0].data_path = f'["{channel}"]'
+            parts.append(f'{variable.name}*({offset:.6g})')
+        driver.expression = '+'.join(parts)
+        driven += 1
+    return driven, skipped
+
+
+def unlink_face_rig(rig):
+    removed = 0
+    for curve, _ in rig_face_drivers(rig):
+        path, axis = curve.data_path, curve.array_index
+        rig.driver_remove(path, axis)
+        bone = rig.path_resolve(path.rsplit('.', 1)[0], False)
+        if bone is not None:
+            bone.location[axis] = 0.0
+        removed += 1
+    return removed
+
+
+def link_face(source, obj, controls=None):
+    """Drive the mesh's matching shape keys from the source armature's face values. A shape key
+    a face rig control already drives is collected in controls, to drive that control instead.
+    Returns (linked, missing value names, shape keys already driven by something else)."""
+    keys = obj.data.shape_keys
+    channels = face_channels(source)
+    names = [block.name for block in keys.key_blocks if block != keys.reference_key]
+    matches = match_face_keys(channels, names)
+    ours = {curve.data_path for curve, *_ in face_drivers(keys)}
+    animation = keys.animation_data
+    busy = []
+    for channel, key_name in matches.items():
+        path = face_key_path(key_name)
+        existing = animation.drivers.find(path) if animation is not None and path not in ours else None
+        if existing is not None:
+            control = face_rig_control(existing) if controls is not None else None
+            if control is None:
+                busy.append(key_name)
+            else:
+                rig, bone, axis, offset = control
+                controls.setdefault((rig, bone, axis), {})[channel] = offset
+            continue
+        if path in ours:
+            keys.driver_remove(path)
+        curve = keys.driver_add(path)
+        plain_driver(curve)
+        driver = curve.driver
+        driver.type = 'AVERAGE'
+        variable = driver.variables.new()
+        variable.name = FACE_VARIABLE
+        variable.type = 'SINGLE_PROP'
+        variable.targets[0].id_type = 'OBJECT'
+        variable.targets[0].id = source
+        variable.targets[0].data_path = f'["{channel}"]'
+        animation = keys.animation_data
+    linked = len(matches) - len(busy)
+    return linked, [channel for channel in channels if channel not in matches], busy
+
+
+def unlink_face(obj):
+    keys = obj.data.shape_keys
+    removed = 0
+    for curve, *_ in face_drivers(keys):
+        path = curve.data_path
+        keys.driver_remove(path)
+        block = keys.path_resolve(path.rsplit('.', 1)[0], False)
+        if block is not None:
+            block.value = 0.0
+        removed += 1
+    return removed
+
+
+def slot_curve(action, slot, path, index):
+    """The F-curve for path/index in the action's channels for this slot, created when missing."""
+    if slot is None:
+        raise ValueError('The rig\'s Action has no slot for it. Reassign the Action, then bake again.')
+    if not len(action.layers):
+        action.layers.new('Layer')
+    layer = action.layers[0]
+    strip = layer.strips[0] if len(layer.strips) else layer.strips.new(type='KEYFRAME')
+    bag = strip.channelbag(slot, ensure=True)
+    return bag.fcurves.find(path, index=index) or bag.fcurves.new(path, index=index)
+
+
+def bake_face_rig(rig):
+    """Key the face rig controls Link Face drives from the baked face values, in the rig's
+    current Action, then remove those drivers. Returns the number of control channels baked."""
+    drivers = rig_face_drivers(rig)
+    if not drivers:
+        raise ValueError(f'{rig.name} has no linked face controls.')
+    recorded = {}
+    for _, terms in drivers:
+        for source, _, _ in terms:
+            if source not in recorded:
+                has_action = (source is not None and source.animation_data is not None
+                              and source.animation_data.action is not None)
+                recorded[source] = ({curve.data_path: curve for curve in _slot_fcurves(source)
+                                     if curve.array_index == 0} if has_action else {})
+    animation = rig.animation_data
+    if animation.use_tweak_mode:
+        raise ValueError('Exit NLA Tweak Mode before baking.')
+    if animation.action is None:
+        action = bpy.data.actions.new(f'{rig.name} Face RGB MoCap')
+        slot = action.slots.new('OBJECT', rig.name)
+        animation.action = action
+        animation.action_slot = slot
+    action = animation.action
+    linear = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items['LINEAR'].value
+    baked = []
+    for curve, terms in drivers:
+        sources = [(recorded[source].get(f'["{name}"]'), offset) for source, name, offset in terms]
+        if not sources or any(found is None or not len(found.keyframe_points) for found, _ in sources):
+            continue
+        points = sources[0][0].keyframe_points
+        coords = array('f', [0]) * (2 * len(points))
+        points.foreach_get('co', coords)
+        for index in range(0, len(coords), 2):
+            coords[index + 1] = sum(found.evaluate(coords[index]) * offset for found, offset in sources)
+        target = slot_curve(action, animation.action_slot, curve.data_path, curve.array_index)
+        while len(target.keyframe_points):
+            target.keyframe_points.remove(target.keyframe_points[-1], fast=True)
+        target.keyframe_points.add(len(points))
+        target.keyframe_points.foreach_set('co', coords)
+        target.keyframe_points.foreach_set('interpolation', array('i', [linear]) * len(points))
+        target.update()
+        baked.append((curve.data_path, curve.array_index))
+    if not baked:
+        raise ValueError('The face source has no recorded face yet. Bake the stream first.')
+    for path, axis in baked:
+        rig.driver_remove(path, axis)
+    return len(baked)
+
+
+def face_rigs(context):
+    """Armatures with Link Face control drivers among the selected objects and the armatures
+    that deform the selected meshes."""
+    rigs = {obj for obj in context.selected_objects if obj.type == 'ARMATURE'}
+    for obj in face_meshes(context):
+        rigs.update(modifier.object for modifier in obj.modifiers
+                    if modifier.type == 'ARMATURE' and modifier.object is not None)
+    return sorted((rig for rig in rigs if rig_face_drivers(rig)), key=lambda rig: rig.name)
+
+
+def bake_face(obj):
+    """Copy the baked face values the mesh's Link Face drivers read into a shape key Action,
+    then remove those drivers. Returns the number of shape keys baked."""
+    keys = obj.data.shape_keys
+    drivers = face_drivers(keys)
+    if not drivers:
+        raise ValueError(f'{obj.name} has no linked face. Use Link Face first.')
+    recorded = {}
+    for _, source, name in drivers:
+        if source is None or source.animation_data is None or source.animation_data.action is None:
+            continue
+        if source not in recorded:
+            recorded[source] = {curve.data_path: curve for curve in _slot_fcurves(source)
+                                if curve.array_index == 0}
+    if not any(recorded.values()):
+        raise ValueError('The face source has no recorded face yet. Bake the stream first.')
+    animation = keys.animation_data_create()
+    if animation.use_tweak_mode:
+        raise ValueError('Exit NLA Tweak Mode before baking.')
+    action = bpy.data.actions.new(f'{obj.name} Face RGB MoCap')
+    slot = action.slots.new('KEY', keys.name)
+    bag = action.layers.new('Face').strips.new(type='KEYFRAME').channelbag(slot, ensure=True)
+    baked = []
+    for curve, source, name in drivers:
+        recorded_curve = recorded.get(source, {}).get(f'["{name}"]')
+        if recorded_curve is None or not len(recorded_curve.keyframe_points):
+            continue
+        points = recorded_curve.keyframe_points
+        coords = array('f', [0]) * (2 * len(points))
+        points.foreach_get('co', coords)
+        interpolation = array('i', [0]) * len(points)
+        points.foreach_get('interpolation', interpolation)
+        target = bag.fcurves.new(curve.data_path, index=0)
+        target.keyframe_points.add(len(points))
+        target.keyframe_points.foreach_set('co', coords)
+        target.keyframe_points.foreach_set('interpolation', interpolation)
+        target.update()
+        baked.append(curve.data_path)
+    if not baked:
+        bpy.data.actions.remove(action)
+        raise ValueError('The face source has no recorded face yet. Bake the stream first.')
+    previous, previous_slot = animation.action, animation.action_slot
+    try:
+        animation.action = action
+        animation.action_slot = slot
+    except (TypeError, RuntimeError):
+        animation.action = previous
+        if previous is not None:
+            animation.action_slot = previous_slot
+        bpy.data.actions.remove(action)
+        raise
+    if previous is not None:
+        previous.use_fake_user = True
+    for path in baked:
+        keys.driver_remove(path)
+    return len(baked)
 
 
 class RigTarget:
@@ -132,6 +555,7 @@ class RigTarget:
         collection = managed_collection(context.scene)
         if collection is not None:
             collection[registry] = obj
+        self.face = setup_face(obj, schema_face(schema))
 
     @staticmethod
     def create_rig(context, collection, names, parents, binds, actor_name):
@@ -188,6 +612,12 @@ class RigTarget:
         for name, basis in zip(self.names, self.basis(payload, offset)):
             self.object.pose.bones[name].matrix_basis = basis
 
+    def apply_face(self, values):
+        obj = self.object
+        for name, value in zip(self.face, values or (0.0,) * len(self.face)):
+            obj[name] = value
+        obj.update_tag()
+
 
 class BakeJob:
     def __init__(self, context, rig, schema):
@@ -208,6 +638,9 @@ class BakeJob:
             fields = [(bone.path_from_id(path), index) for path, size in channels for index in range(size)]
             self.fields.append((mode, fields))
             self.tracks.append([array('f') for _ in fields])
+        self.face = rig.face
+        self.face_count = 0
+        self.face_tracks = [array('f') for _ in rig.face]
         self.times = array('f')
         self.interpolation = array('i')
         self.last_frame = -1
@@ -219,17 +652,21 @@ class BakeJob:
     def start(self, payload):
         meta = json.loads(payload)
         fps, count = float(meta['fps']), int(meta['frames'])
+        face = meta.get('face', 0)
         if (meta['actor'] != self.actor or meta['rig'] != self.key or
-                not math.isfinite(fps) or not 0 < fps <= 240 or not 1 <= count <= MAX_BAKE_FRAMES):
+                not math.isfinite(fps) or not 0 < fps <= 240 or not 1 <= count <= MAX_BAKE_FRAMES
+                or type(face) is not int or face not in {0, len(self.face)}):
             raise ValueError('Unexpected bake source.')
         self.count = count
+        self.face_count = face
         self.rate = self.scene.render.fps / (self.scene.render.fps_base * fps)
         enums = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items
         self.linear = enums['LINEAR'].value
         self.constant = enums['CONSTANT'].value
 
     def receive(self, payload):
-        size = 4 + len(self.rig.names) * 48
+        pose_size = 4 + len(self.rig.names) * 48
+        size = pose_size + self.face_count * 4
         if self.count is None or not payload or len(payload) % size:
             raise ValueError('Invalid bake frame data.')
         for offset in range(0, len(payload), size):
@@ -256,6 +693,12 @@ class BakeJob:
                     values = tuple(euler)
                 for track, value in zip(self.tracks[i], (*location, *values, *scale)):
                     track.append(value)
+            if self.face_count:
+                face = struct.unpack_from(f'<{self.face_count}f', payload, offset + pose_size)
+                if not all(math.isfinite(value) for value in face):
+                    raise ValueError('Invalid face numbers.')
+                for track, value in zip(self.face_tracks, face):
+                    track.append(value)
 
     def prepare_action(self):
         if not self.times:
@@ -265,8 +708,11 @@ class BakeJob:
         self.slot = self.action.slots.new('OBJECT', obj.name)
         strip = self.action.layers.new('Motion').strips.new(type='KEYFRAME')
         self.bag = strip.channelbag(self.slot, ensure=True)
-        self.curves = iter((path, component, values) for (_, fields), tracks in zip(self.fields, self.tracks)
-                           for (path, component), values in zip(fields, tracks))
+        bones = ((path, component, values) for (_, fields), tracks in zip(self.fields, self.tracks)
+                 for (path, component), values in zip(fields, tracks))
+        face = ((f'["{name}"]', 0, values) for name, values in zip(self.face, self.face_tracks)
+                if self.face_count)
+        self.curves = iter((*bones, *face))
 
     def write_curves(self, until):
         while time.perf_counter() < until:
@@ -337,6 +783,8 @@ class Receiver:
         self.scene_id = self.target_layer = None
         self.generation = 0
         self.selection_requested = False
+        self.face_requested = False
+        self.face_packet = None
         self.paused_for_context = False
         self.status = 'Disconnected'
 
@@ -367,6 +815,8 @@ class Receiver:
         self.selected = None
         self.scene_id = self.target_layer = None
         self.selection_requested = False
+        self.face_requested = False
+        self.face_packet = None
         self.paused_for_context = False
         self.status = status
 
@@ -448,6 +898,31 @@ class Receiver:
             self.close('Stream stopped after baking.')
         return True
 
+    def faces_for(self, sequence):
+        """{slot: face values} sent with this snapshot, or None when no face values came with it."""
+        payload = self.face_packet
+        if payload is None:
+            return None
+        face_sequence, count = SNAPSHOT.unpack_from(payload)
+        if face_sequence != sequence:
+            return None
+        if count > MAX_ACTORS:
+            raise ValueError('Too many faces in stream.')
+        offset, faces = SNAPSHOT.size, {}
+        for _ in range(count):
+            slot, = struct.unpack_from('<I', payload, offset)
+            names = schema_face(self.schemas[slot]) if slot in self.schemas else None
+            if names is None or slot in faces:
+                raise ValueError('Invalid face slot.')
+            values = struct.unpack_from(f'<{len(names)}f', payload, offset + 4)
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError('Invalid face numbers.')
+            faces[slot] = values
+            offset += 4 + 4 * len(names)
+        if offset != len(payload):
+            raise ValueError('Invalid face size.')
+        return faces
+
     def apply(self, context, payload):
         sequence, count = SNAPSHOT.unpack_from(payload)
         if sequence <= self.sequence:
@@ -488,6 +963,11 @@ class Receiver:
             live[slot] = rig
             visible.add(rig.object)
         self.rigs = live
+        faces = self.faces_for(sequence)
+        if faces is not None:
+            for slot, rig in live.items():
+                if rig.face:
+                    rig.apply_face(faces.get(slot))
         if self.visible != visible:
             for obj in canonical_rigs(context.scene):
                 if context.view_layer.objects.get(obj.name) == obj and obj.hide_get() == (obj in visible):
@@ -533,14 +1013,20 @@ class Receiver:
                             or not isinstance(schema['actor'], str) or len(schema['actor']) != 64
                             or not isinstance(schema['name'], str) or not 1 <= len(schema['bones']) <= 128):
                         raise ValueError('Invalid stream rig declaration.')
+                    face = schema_face(schema)
                     self.schemas[slot] = schema
                     if schema.get('selection') == 1 and not self.selection_requested:
                         self.sock.sendall(b'V')
                         self.selection_requested = True
+                    if face is not None and not self.face_requested:
+                        self.sock.sendall(b'W')
+                        self.face_requested = True
                     self.rigs.pop(slot, None)
                     self.snapshot = None
                 elif kind == ord('S'):
                     self.snapshot = payload
+                elif kind == ord('E') and self.face_requested:
+                    self.face_packet = payload
                 elif kind in (ord('H'), ord('D'), ord('Z'), ord('F')):
                     self.bake_packet(kind, payload)
                     redraw = True
@@ -755,6 +1241,134 @@ class RGBMOCAP_PT_BoneStream(bpy.types.Panel):
         layout.label(text=receiver.status)
         if receiver.bake_status:
             layout.label(text=receiver.bake_status)
+
+
+class RGBMOCAP_FaceProps(bpy.types.PropertyGroup):
+    source: PointerProperty(
+        type=bpy.types.Object, name='Face Source',
+        description='RGB MoCap armature whose face values drive the shape keys. Empty: the active or only one',
+        poll=lambda self, obj: obj.type == 'ARMATURE' and bool(face_channels(obj)))
+    result: StringProperty(options={'SKIP_SAVE'})
+
+
+class RGBMOCAP_OT_FaceLink(bpy.types.Operator):
+    bl_idname = 'rgbmocap_bone_stream.link_face'
+    bl_label = 'Link Face'
+    bl_description = ('Drive the matching ARKit shape keys of the selected meshes from the face source. '
+                      'Select every face mesh (head, teeth, eyes, beard)')
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and face_source(context) is not None and bool(face_meshes(context))
+
+    def execute(self, context):
+        source = face_source(context)
+        total = len(face_channels(source))
+        lines, missing, busy, controls = [], None, [], {}
+        for obj in face_meshes(context):
+            linked, unmatched, driven = link_face(source, obj, controls)
+            lines.append(f'{obj.name}: {linked} of {total} linked')
+            missing = set(unmatched) if missing is None else missing & set(unmatched)
+            busy += driven
+        for rig in sorted({rig for rig, _, _ in controls}, key=lambda rig: rig.name):
+            driven, skipped = link_face_rig(source, {key: terms for key, terms in controls.items() if key[0] == rig})
+            lines.append(f'{rig.name}: {driven} face rig controls driven')
+            busy += skipped
+        missing = [name for name in face_channels(source) if name in (missing or ())]
+        if missing:
+            lines.append(f'{len(missing)} face values have no shape key (Info log lists them)')
+        if busy:
+            lines.append(f'Skipped {len(busy)} shape keys or controls driven by something else')
+        context.scene.rgbmocap_face.result = '\n'.join(lines)
+        details = lines[:-2 if missing and busy else -1 if missing or busy else None]
+        if missing:
+            details.append('No shape key for: ' + ', '.join(missing))
+        if busy:
+            details.append('Driven by something else, not changed: ' + ', '.join(busy))
+        self.report({'INFO'}, '; '.join(details))
+        return {'FINISHED'}
+
+
+class RGBMOCAP_OT_FaceUnlink(bpy.types.Operator):
+    bl_idname = 'rgbmocap_bone_stream.unlink_face'
+    bl_label = 'Unlink'
+    bl_description = ('Remove the Link Face drivers from the selected meshes and their face rig, '
+                      'and rest those shape keys and controls at 0')
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and (any(face_drivers(obj.data.shape_keys) for obj in face_meshes(context))
+                                             or bool(face_rigs(context)))
+
+    def execute(self, context):
+        rigs = face_rigs(context)
+        removed = sum(unlink_face(obj) for obj in face_meshes(context)) + sum(map(unlink_face_rig, rigs))
+        context.scene.rgbmocap_face.result = f'Removed {removed} face drivers'
+        self.report({'INFO'}, f'Removed {removed} face drivers.')
+        return {'FINISHED'}
+
+
+class RGBMOCAP_OT_FaceBake(bpy.types.Operator):
+    bl_idname = 'rgbmocap_bone_stream.bake_face'
+    bl_label = 'Bake Face'
+    bl_description = ('Copy the baked face into the selected meshes\' own shape key animation and key '
+                      'their face rig controls, then remove the Link Face drivers, so the stream armature '
+                      'is no longer needed')
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and (any(face_drivers(obj.data.shape_keys) for obj in face_meshes(context))
+                                             or bool(face_rigs(context)))
+
+    def execute(self, context):
+        lines = []
+        for rig in face_rigs(context):
+            try:
+                lines.append(f'{rig.name}: keyed {bake_face_rig(rig)} face rig controls')
+            except (ValueError, TypeError, RuntimeError) as error:
+                lines.append(f'{rig.name}: {error}')
+        for obj in face_meshes(context):
+            if not face_drivers(obj.data.shape_keys):
+                continue
+            try:
+                lines.append(f'{obj.name}: baked {bake_face(obj)} shape keys')
+            except (ValueError, TypeError, RuntimeError) as error:
+                lines.append(f'{obj.name}: {error}')
+        context.scene.rgbmocap_face.result = '\n'.join(lines)
+        self.report({'INFO'}, '; '.join(lines))
+        return {'FINISHED'}
+
+
+class RGBMOCAP_PT_BoneStreamFace(bpy.types.Panel):
+    bl_label = 'Face'
+    bl_idname = 'RGBMOCAP_PT_bone_stream_face'
+    bl_parent_id = 'RGBMOCAP_PT_bone_stream'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'RGB MoCap'
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.rgbmocap_face
+        layout.prop(props, 'source')
+        source = face_source(context)
+        if source is None:
+            layout.label(text='Turn on Stream face in RGB MoCap.' if not face_sources(context.scene)
+                         else 'Choose the Face Source armature.')
+        elif props.source is None:
+            layout.label(text='Using ' + source.name)
+        meshes = face_meshes(context)
+        layout.label(text=f'{len(meshes)} selected mesh(es) with shape keys' if meshes
+                     else 'Select the character\'s face meshes.')
+        row = layout.row(align=True)
+        row.operator('rgbmocap_bone_stream.link_face')
+        row.operator('rgbmocap_bone_stream.unlink_face')
+        layout.operator('rgbmocap_bone_stream.bake_face')
+        for line in props.result.splitlines():
+            layout.label(text=line)
 
 
 # ===================================================================== retarget
@@ -2190,7 +2804,9 @@ class RGBRT_PT_result(Panel):
 
 
 CLASSES = (RGBMOCAP_OT_BoneStreamConnect, RGBMOCAP_OT_BoneStreamDisconnect,
-           RGBMOCAP_OT_BoneStreamClean, RGBMOCAP_OT_BoneStreamBake, RGBMOCAP_PT_BoneStream)
+           RGBMOCAP_OT_BoneStreamClean, RGBMOCAP_OT_BoneStreamBake, RGBMOCAP_PT_BoneStream,
+           RGBMOCAP_FaceProps, RGBMOCAP_OT_FaceLink, RGBMOCAP_OT_FaceUnlink, RGBMOCAP_OT_FaceBake,
+           RGBMOCAP_PT_BoneStreamFace)
 
 RETARGET_CLASSES = (RGBRT_Props, RGBRT_OT_pick, RGBRT_OT_match_facing, RGBRT_OT_retarget,
                     RGBRT_PT_main, RGBRT_PT_feet, RGBRT_PT_twist, RGBRT_PT_shoulders, RGBRT_PT_options,
@@ -2205,6 +2821,7 @@ def register():
     bpy.app.handlers.load_pre.append(before_load)
     bpy.app.handlers.undo_post.append(after_undo)
     bpy.app.handlers.redo_post.append(after_undo)
+    bpy.types.Scene.rgbmocap_face = PointerProperty(type=RGBMOCAP_FaceProps)
     for cls in RETARGET_CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.rgbmocap_retarget = PointerProperty(type=RGBRT_Props)
@@ -2220,5 +2837,7 @@ def unregister():
     bpy.app.handlers.undo_post.remove(after_undo)
     bpy.app.handlers.redo_post.remove(after_undo)
     del bpy.types.WindowManager.rgbmocap_bone_stream_port
+    if hasattr(bpy.types.Scene, 'rgbmocap_face'):
+        del bpy.types.Scene.rgbmocap_face
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

@@ -153,8 +153,6 @@ def stream(args, report):
         raise ValueError('--seconds must be positive and finite.')
     if args.port is not None and (args.target != 'blender' or not 1 <= args.port <= 65535):
         raise ValueError('The Blender port must be in the range 1–65535.')
-    if args.face and args.target != 'unreal':
-        raise ValueError('Face curves are available with the Unreal target.')
     root, group, rows = select_takes(args)
     archive = None
     if args.face:
@@ -227,7 +225,8 @@ def stream(args, report):
             if args.target == 'unreal':
                 sender.publish(tuple(actors.values()), faces=faces, takes=bake_takes)
             else:
-                sender.publish(tuple(actors.values()), tuple(keys.values()))
+                sender.publish(tuple(actors.values()), tuple(keys.values()),
+                               faces=faces if args.face else None)
                 from queue import Empty
                 try:
                     connection, command, actor, rig_key = sender.commands.get_nowait()
@@ -235,7 +234,7 @@ def stream(args, report):
                     pass
                 else:
                     if connection == sender.connection and command != ord('A'):
-                        sender.bake_reply = connection, bake_plan(actor, rig_key, keys, takes)
+                        sender.bake_reply = connection, bake_plan(actor, rig_key, keys, takes, archive)
                         sender.changed.set()
             ticks += 1
         # Allow the sender to publish its final pose before closing the transport.
@@ -272,8 +271,9 @@ def reference(args, report):
     return {'project': str(path), 'output': str(target)}
 
 
-def bake_plan(actor, rig_key, keys, takes):
+def bake_plan(actor, rig_key, keys, takes, archive=None):
     from .bone_stream import MAX_BAKE_FRAMES
+    from .unreal_bake import BakeFace
     spans = []
     for _, person, state, rig, frames, transform in takes:
         if keys[person['id']] != actor:
@@ -281,7 +281,10 @@ def bake_plan(actor, rig_key, keys, takes):
         if rig.key != rig_key:
             return 'The saved takes use different bind rigs. Choose one take for baking.'
         start, fps = state['start'], state['fps']
-        spans.append((start, start+len(frames)/fps, start, fps, frames, rig, transform))
+        ident = person['id']
+        face = (BakeFace(archive, ident, float(start), float(fps))
+                if archive is not None and ident in archive.index else None)
+        spans.append((start, start+len(frames)/fps, start, fps, frames, rig, transform, face))
     if not spans:
         return 'Choose a streamed person before baking.'
     spans.sort(key=lambda row: row[0])

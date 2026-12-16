@@ -4,13 +4,17 @@ import json
 from queue import Empty
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from .bone_stream import BoneStream, MAX_ACTORS, MAX_BAKE_FRAMES, PORT
+from .local_choices import remember, restore
 from .paths import ROOT
 from .unreal_stream import UnrealStream, subject_name
 from .unreal_bake import BakeFace, BakeTake
+
+
+STREAM_CHOICES = 'blender_stream'
 
 
 def stream_rig(asset):
@@ -48,6 +52,14 @@ class StreamWorkspace:
         reset_port.clicked.connect(self.reset_stream_port)
         port_row.addWidget(reset_port)
         port_controls.addLayout(port_row)
+        self.stream_face = QCheckBox('Stream face')
+        self.stream_face.setAccessibleName('Stream face to Blender')
+        self.stream_face.setToolTip('Also send saved Track Face expressions (52 ARKit values) for each person. '
+                                    'In Blender, use Link Face to drive the character\'s shape keys. '
+                                    'Needs add-on 1.11 or later.')
+        restore({'face': self.stream_face}, STREAM_CHOICES)
+        self.stream_face.toggled.connect(self.stream_face_toggled)
+        port_controls.addWidget(self.stream_face)
         column.addWidget(self.stream_port_controls)
         self.stream_port_controls.hide()
         self.stream_unreal_controls = QWidget()
@@ -130,6 +142,17 @@ class StreamWorkspace:
             self._stream_port_error = str(error)
             self.log.append('Unreal Live Link: ' + str(error))
         self.stream_tab_changed(self.people_tabs.currentIndex())
+
+    def stream_face_toggled(self, _checked):
+        try:
+            remember({'face': self.stream_face}, STREAM_CHOICES)
+        except (OSError, ValueError) as error:
+            self.log.append('Could not remember the Stream face choice: ' + str(error))
+        self._stream_frame = None
+        self.update_stream()
+
+    def blender_face_enabled(self):
+        return self.stream_target.currentIndex() == 1 and self.stream_face.isChecked()
 
     def reset_stream_port(self):
         self.stream_port.setValue(PORT)
@@ -306,11 +329,13 @@ class StreamWorkspace:
         fps = float(self.info['fps'])
         origin, count = self.source_offset, int(self.info['frames'])
         preferred = None
+        face = self.blender_face_enabled()
 
-        def segment(first, end, start, rate, frames, rig, transform):
+        def segment(first, end, start, rate, frames, rig, transform, project):
             if rig is None or frames is None:
                 raise ValueError('Prepare the motion for all takes before baking.')
-            return first, end, start, rate, getattr(frames, 'path', frames), rig, transform
+            return (first, end, start, rate, getattr(frames, 'path', frames), rig, transform,
+                    self.stream_bake_face(project, ident) if face else None)
 
         if self.people_state:
             scene = self.scene_data
@@ -321,7 +346,7 @@ class StreamWorkspace:
 
             def take_segment(first, end, take):
                 return segment(first, end, take.start, take.fps, take.arrays.get('rig'),
-                               stream_rig(take.target_asset), take.transform)
+                               stream_rig(take.target_asset), take.transform, take.project)
 
             spans = [take_segment(first, end, take) for first, end, take in scene.spans.get(ident, ())]
             take = scene.by_project.get(self.project)
@@ -332,7 +357,7 @@ class StreamWorkspace:
             if view.target_frames is not None:
                 count = min(count, len(view.target_frames))
             spans = [segment(origin, origin + count/fps, origin, fps, view.target_frames,
-                             stream_rig(view.target_asset), None)]
+                             stream_rig(view.target_asset), None, self.project)]
         rigs = [span[5] for span in spans + ([preferred] if preferred else [])]
         active = next((rig for rig in rigs if rig.key == key), None)
         if active is None:
@@ -343,6 +368,18 @@ class StreamWorkspace:
         if not 0 < count <= MAX_BAKE_FRAMES:
             raise ValueError(f'Bake supports up to {MAX_BAKE_FRAMES:,} timeline frames.')
         return actor, key, fps, origin, count, spans, [span[0] for span in spans], preferred
+
+    def stream_bake_face(self, project, ident):
+        """Saved Track Face data for one take, or None (the bake then keys a neutral face)."""
+        try:
+            source_state = self.stream_face_source(project)
+            if source_state is not None:
+                archive, state = source_state
+                if ident in archive.index:
+                    return BakeFace(archive, ident, float(state['start']), float(state['fps']))
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            self.log.append('Face bake unavailable: ' + str(error))
+        return None
 
     def stream_actor_id(self, ident):
         return sha256(f'{self._stream_scope!r}/{ident}'.encode('utf-8')).hexdigest()
@@ -429,7 +466,8 @@ class StreamWorkspace:
         sources = tuple(self.stream_sources_at_playhead(rows)) if connected or unreal else ()
         checked = tuple(sorted(self._stream_checked)) if connected or unreal else None
         face_stamp = None
-        if unreal:
+        blender_face = not unreal and self.blender_face_enabled()
+        if unreal or blender_face:
             root = self.face_project()
             if root is not None:
                 face_file = root / 'face_capture.npz'
@@ -440,7 +478,7 @@ class StreamWorkspace:
                                       (root / 'project.json').stat().st_mtime_ns)
                 except OSError:
                     face_stamp = None
-        key = (checked, face_stamp, rate, tuple((ident, name, rig.key, id(frames), frame, id(transform))
+        key = (checked, blender_face, face_stamp, rate, tuple((ident, name, rig.key, id(frames), frame, id(transform))
                               for ident, name, rig, frames, frame, transform in sources))
         if key != self._stream_frame:
             selected = {
@@ -455,8 +493,8 @@ class StreamWorkspace:
             except (OSError, ValueError, IndexError) as error:
                 self.log.append(f'Bone stream could not read motion: {error}')
                 actors = ()
-            if unreal:
-                faces = {}
+            faces = {}
+            if unreal or blender_face:
                 for ident, *_ in sources:
                     try:
                         face = self.stream_face_at_playhead(ident)
@@ -467,6 +505,7 @@ class StreamWorkspace:
                         if warning != getattr(self, '_stream_face_warning', None):
                             self.log.append('Face stream unavailable: ' + warning)
                             self._stream_face_warning = warning
+            if unreal:
                 takes = {}
                 for ident, _, rig, frames, _, transform in sources:
                     project = self.project
@@ -488,7 +527,8 @@ class StreamWorkspace:
                                                       rate or fps, rig, transform, bake_face)
                 sender.publish(actors, faces=faces, takes=takes, fps=rate)
             else:
-                sender.publish(actors, tuple(selected.values()) if checked is not None else None, fps=rate)
+                sender.publish(actors, tuple(selected.values()) if checked is not None else None,
+                               faces=faces if blender_face else None, fps=rate)
             self._stream_frame = key
         return len(sources)
 
