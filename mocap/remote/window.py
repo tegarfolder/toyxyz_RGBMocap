@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
 
 from ..paths import ROOT, worker_command
 from ..team_runtime import is_team
-from . import settings
+from . import settings, startup
 
 TITLE = 'Remote and Backend Mode'
 # Work that is light or waits for the user; it never queues behind team jobs.
@@ -24,8 +24,8 @@ NOTES = {
     settings.OFF: 'Everything is processed on this PC.',
     settings.REMOTE: 'ExMR runs on a worker PC and the result comes back here. This PC needs no AI models for it. '
                      'Other motion models still run here.',
-    settings.BACKEND: 'Team PCs can use this PC for ExMR, one job at a time. Keep RGB MoCap open. '
-                      'This PC stays awake while the mode is on.',
+    settings.BACKEND: 'Team PCs can use this PC for ExMR, one job at a time. A small window replaces this one, '
+                      'and closing it keeps Backend Mode in the tray. This PC stays awake while the mode is on.',
 }
 TEAM_NOTE = ('This PC has the team setup. ExMR runs on the worker PC and the result comes back here. Enter the address and '
              'key shown on the worker PC in File > Remote and Backend Mode.')
@@ -39,6 +39,13 @@ def text_field(text=''):
     return field
 
 
+def port_box(value):
+    box = QSpinBox()
+    box.setRange(1024, 65535)
+    box.setValue(value)
+    return box
+
+
 def boot(*arguments):
     return [sys.executable, '-I', '-X', 'utf8', '-B', str(ROOT / 'remote_boot.py'), *map(str, arguments)]
 
@@ -46,9 +53,10 @@ def boot(*arguments):
 class RemoteController(QObject):
     changed = Signal()
 
-    def __init__(self, window):
+    def __init__(self, window, host=None):
         super().__init__(window)
         self.window = window
+        self.host = host  # The Backend Mode window that owns this process, if any.
         self.value = settings.load()
         self.process = None
         self.state, self.message, self.addresses, self.jobs = 'off', '', [], []
@@ -58,6 +66,19 @@ class RemoteController(QObject):
         self.button.clicked.connect(self.open_queue)
         self.changed.connect(self.refresh)
         self.refresh()
+
+    def attach(self, window):
+        """Serve the full app too, without restarting the backend process."""
+        self.window = window
+        return self
+
+    def front(self):
+        """The window that questions belong to."""
+        return self.window if self.host is None or self.window.isVisible() else self.host
+
+    def keep_in_tray(self, window):
+        """Closing the full app hides it while Backend Mode owns this process."""
+        return self.host is not None and self.host.keep(window)
 
     # Job routing --------------------------------------------------------------
 
@@ -132,6 +153,8 @@ class RemoteController(QObject):
             self.queue_window.close()
         if self.cancelling is not None:
             self.cancelling.join(3)
+        if self.host is None and self.value['mode'] == settings.BACKEND:
+            startup.requested = True
         self.stop()
 
     def stop(self):
@@ -187,7 +210,8 @@ class RemoteController(QObject):
         self.process = None
         process.deleteLater()
         if self.state != 'failed':
-            self.state, self.message = 'failed', 'Backend Mode stopped. Open its settings and press OK to start it again.'
+            self.state, self.message = 'failed', 'Backend Mode stopped. ' + ('Press Start Again.' if self.host else
+                                                                             'Open its settings and press OK to start it again.')
             self.log(self.message)
         self.jobs = []
         self.changed.emit()
@@ -197,7 +221,7 @@ class RemoteController(QObject):
 
     @staticmethod
     def describe(job):
-        from ..gui import STAGES
+        from ..stage_names import STAGES
         return job['pc'] + (': ' + STAGES.get(job['stage'], job['stage']) if job['stage'] else '')
 
     def confirm_close(self, question='Close RGB MoCap and stop this work?'):
@@ -205,7 +229,7 @@ class RemoteController(QObject):
         jobs = self.team_jobs()
         if not jobs:
             return True
-        answer = QMessageBox.question(self.window, 'Backend Mode', 'Team PCs are using this PC:\n\n' + '\n'.join(map(self.describe, jobs[:8]))
+        answer = QMessageBox.question(self.front(), 'Backend Mode', 'Team PCs are using this PC:\n\n' + '\n'.join(map(self.describe, jobs[:8]))
                                       + '\n\n' + question)
         return answer == QMessageBox.Yes
 
@@ -228,15 +252,23 @@ class RemoteController(QObject):
         access = lambda item: (item['mode'], item['backend']['port'], item['backend']['key'])
         restart = self.process is not None and access(settings.normalize(value)) != access(self.value)
         if restart and not self.confirm_close('Change the mode and stop this work?'):
-            return
+            return False
+        new = self.value['mode'] != settings.BACKEND
         self.value = settings.save(value)
+        if new and self.host is None and self.value['mode'] == settings.BACKEND and self.window.close():
+            QApplication.quit()  # launch_source.py continues with the small window.
+            return True
         if restart:
             self.stop()
         self.start()
         self.changed.emit()
         self.window.update_readiness()
+        return True
 
     def open_queue(self):
+        if self.host is not None:
+            self.host.show_window()
+            return
         from .queue_window import QueueWindow
         if self.queue_window is None:
             self.queue_window = QueueWindow(self.window, self)
@@ -245,6 +277,9 @@ class RemoteController(QObject):
         self.queue_window.activateWindow()
 
     def open_settings(self):
+        if self.host is not None:
+            self.host.show_window()
+            return
         if self.window.busy:
             self.window.status.setText('Wait for the current job to finish, or cancel it, before changing the mode.')
             return
@@ -256,6 +291,61 @@ class RemoteController(QObject):
             QMessageBox.warning(self.window, TITLE, f'Could not save settings.\n{error}')
         finally:
             dialog.deleteLater()
+
+
+class BackendForm(QWidget):
+    """Address, key and limits of this worker PC."""
+    changed = Signal()
+
+    def __init__(self, controller, value):
+        super().__init__()
+        self.controller = controller
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 6, 0, 8)
+        self.place = QLabel()
+        self.place.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.place.setToolTip('Enter one of these on each team PC.')
+        self.show_addresses()
+        form.addRow('This PC', self.place)
+        self.key = text_field(value['key'] or settings.new_key())
+        self.key.setToolTip('Enter the same key on each team PC. To replace a worker PC, enter its key here '
+                            'and team PCs only need the new address.')
+        copy = QPushButton('Copy')
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(settings.clean_key(self.key.text())))
+        renew = QPushButton('New Key')
+        renew.setToolTip('Team PCs must enter the new key before they can connect again.')
+        renew.clicked.connect(lambda: self.key.setText(settings.new_key()))
+        row = QHBoxLayout()
+        row.addWidget(self.key, 1)
+        row.addWidget(copy)
+        row.addWidget(renew)
+        form.addRow('Key', row)
+        self.port = port_box(value['port'])
+        form.addRow('Port', self.port)
+        self.keep_days = QSpinBox()
+        self.keep_days.setRange(1, 365)
+        self.keep_days.setSuffix(' days')
+        self.keep_days.setValue(value['keep_days'])
+        self.keep_days.setToolTip('Remove temporary project copies on this PC after this time without use. '
+                                  'Team PCs keep their projects. When this drive is nearly full, the oldest copies go earlier.')
+        form.addRow('Keep copies for', self.keep_days)
+        note = QLabel('If Windows Firewall asks, allow Python on private networks. Share the key only with your team: '
+                      'it lets a PC run processing here.')
+        note.setWordWrap(True)
+        note.setObjectName('muted')
+        form.addRow(note)
+        for signal in (self.key.textChanged, self.port.valueChanged, self.keep_days.valueChanged):
+            signal.connect(lambda *_: self.changed.emit())
+
+    def show_addresses(self):
+        from .server import local_addresses
+        self.place.setText('\n'.join((local_addresses() or self.controller.addresses) + [socket.gethostname()]))
+
+    def value(self):
+        key = settings.clean_key(self.key.text())
+        if len(key) < settings.MIN_KEY:
+            raise ValueError(f'Use a key with at least {settings.MIN_KEY} characters, or press New Key.')
+        return dict(port=self.port.value(), key=key, keep_days=self.keep_days.value())
 
 
 class RemoteDialog(QDialog):
@@ -285,12 +375,13 @@ class RemoteDialog(QDialog):
         self.note.setWordWrap(True)
         self.note.setObjectName('muted')
         layout.addWidget(self.note)
-        self.pages = {}
-        for mode, build in ((settings.REMOTE, self.remote_form), (settings.BACKEND, self.backend_form)):
-            page = self.pages[mode] = QWidget()
-            form = QFormLayout(page)
-            form.setContentsMargins(0, 6, 0, 8)
-            build(form)
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 6, 0, 8)
+        self.remote_form(form)
+        self.backend = BackendForm(controller, self.value['backend'])
+        self.pages = {settings.REMOTE: page, settings.BACKEND: self.backend}
+        for page in self.pages.values():
             layout.addWidget(page)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -299,12 +390,6 @@ class RemoteDialog(QDialog):
         layout.addWidget(buttons)
         self.setMinimumWidth(460)
         self.update_pages()
-
-    def port_box(self, value):
-        box = QSpinBox()
-        box.setRange(1024, 65535)
-        box.setValue(value)
-        return box
 
     def remote_form(self, form):
         self.address = QComboBox()
@@ -325,7 +410,7 @@ class RemoteDialog(QDialog):
         self.key = text_field()
         self.key.setPlaceholderText('Key shown in Backend Mode on the worker PC')
         form.addRow('Key', self.key)
-        self.port = self.port_box(settings.DEFAULT_PORT)
+        self.port = port_box(settings.DEFAULT_PORT)
         form.addRow('Port', self.port)
         self.test_button = QPushButton('Test Connection')
         self.test_button.clicked.connect(self.test)
@@ -339,41 +424,6 @@ class RemoteDialog(QDialog):
         for signal in (self.key.textEdited, self.port.valueChanged):
             signal.connect(self.reset_test)
         self.worker_changed(self.value['worker'])
-
-    def backend_form(self, form):
-        from .server import local_addresses
-        addresses = self.controller.addresses or local_addresses()
-        place = QLabel('\n'.join(addresses + [socket.gethostname()]))
-        place.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        place.setToolTip('Enter one of these on each team PC.')
-        form.addRow('This PC', place)
-        self.backend_key = text_field(self.value['backend']['key'] or settings.new_key())
-        self.backend_key.setToolTip('Enter the same key on each team PC. To replace a worker PC, enter its key here '
-                                    'and team PCs only need the new address.')
-        copy = QPushButton('Copy')
-        copy.clicked.connect(lambda: QApplication.clipboard().setText(settings.clean_key(self.backend_key.text())))
-        renew = QPushButton('New Key')
-        renew.setToolTip('Team PCs must enter the new key before they can connect again.')
-        renew.clicked.connect(lambda: self.backend_key.setText(settings.new_key()))
-        row = QHBoxLayout()
-        row.addWidget(self.backend_key, 1)
-        row.addWidget(copy)
-        row.addWidget(renew)
-        form.addRow('Key', row)
-        self.backend_port = self.port_box(self.value['backend']['port'])
-        form.addRow('Port', self.backend_port)
-        self.keep_days = QSpinBox()
-        self.keep_days.setRange(1, 365)
-        self.keep_days.setSuffix(' days')
-        self.keep_days.setValue(self.value['backend']['keep_days'])
-        self.keep_days.setToolTip('Remove temporary project copies on this PC after this time without use. '
-                                  'Team PCs keep their projects. When this drive is nearly full, the oldest copies go earlier.')
-        form.addRow('Keep copies for', self.keep_days)
-        note = QLabel('If Windows Firewall asks, allow Python on private networks. Share the key only with your team: '
-                      'it lets a PC run processing here.')
-        note.setWordWrap(True)
-        note.setObjectName('muted')
-        form.addRow(note)
 
     def mode(self):
         return self.choice.currentData()
@@ -469,10 +519,7 @@ class RemoteDialog(QDialog):
                 worker = self.worker()
                 settings.remember_worker(value, **worker)
             elif mode == settings.BACKEND:
-                key = settings.clean_key(self.backend_key.text())
-                if len(key) < settings.MIN_KEY:
-                    raise ValueError(f'Use a key with at least {settings.MIN_KEY} characters, or press New Key.')
-                value['backend'] = dict(port=self.backend_port.value(), key=key, keep_days=self.keep_days.value())
+                value['backend'].update(self.backend.value())
         except ValueError as error:
             QMessageBox.warning(self, TITLE, str(error))
             return

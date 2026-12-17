@@ -32,7 +32,11 @@ See the [manual camera guide](USER_GUIDE.md#adjust-the-camera-and-motion-togethe
 exit code. `server.py` runs the ordinary worker command, one job at a time. A job
 belongs to the server, not to a connection: the relay reads its numbered output
 and may reconnect, so every file request must be safe to repeat, and Cancel is
-its own request. `copies.py` removes unused copies. A missing copy must never
+its own request. `backend_window.py` owns the Backend Mode process: the small window,
+the tray icon and, on request, the full app, which shares its `RemoteController`.
+`startup.py` adds the login task and keeps one process per installation. The app
+accepts only `python.exe`, so `pythonw.exe` just starts it without a console.
+`copies.py` removes unused copies. A missing copy must never
 look like files deleted on purpose, because `fetch` would delete the originals.
 Keep modified times exact in both directions: result receipts depend on them.
 Receipts also record the times of app code and models. `files.Stamps` exchanges

@@ -2,7 +2,7 @@
 
 Run ExMR on one worker PC and use the result on other PCs in the same office.
 
-- **Worker PC**: has the AI models. RGB MoCap is open with **Backend Mode** on.
+- **Worker PC**: has the AI models. **Backend Mode** is on and runs in the tray.
 - **Team PC**: uses **Remote Mode**. It needs no AI models for ExMR. It keeps the
   finished project, shows it, exports it and streams it to Blender.
 
@@ -31,14 +31,34 @@ later, run `install.cmd --full`. It downloads the full installation.
 ## Set up
 
 1. On the worker PC, open **File > Remote and Backend Mode**, choose **Backend
-   Mode** and press **OK**. If Windows Firewall asks, allow Python on private
-   networks. Note the address and the key.
+   Mode** and press **OK**. The small Backend Mode window replaces the app. If Windows
+   Firewall asks, allow Python on private networks. Note the address and the key.
 2. Start RGB MoCap on each team PC. With the team setup, the window for the worker
    PC opens by itself. With the full installation, open **File > Remote and Backend
    Mode** and choose **Remote Mode**. Enter the address and the key, then press
    **Test Connection**.
 3. Choose ExMR and work as usual. The button at the top right shows the mode.
    Click it to see the worker's queue.
+
+## Backend Mode on the worker PC
+
+In Backend Mode, RGB MoCap opens only a small window with the backend settings and
+the worker queue. It has no 3D view, so it also works on a PC without a monitor.
+
+- **Close** the window to keep Backend Mode running in the tray. Click the tray icon,
+  or start RGB MoCap again, to open it. Choose **Quit** to stop it.
+- **Start when I sign in to Windows** starts it in the tray at login. RGB MoCap asks
+  about this the first time. It adds the task `RGB MoCap Backend` to the Windows Task
+  Scheduler. Windows may ask for administrator permission once, not for later changes.
+- **Open Full App** opens the motion workspace, for example for Model Manager. Team
+  jobs keep running, also when you close it again.
+- **Turn Off Backend Mode** returns to the full app.
+
+Quit Backend Mode before you run `update.cmd`, `install.cmd` or another setup.
+Messages are saved in `cache\remote\backend.log`. If you move or delete the RGB MoCap
+folder, remove the old task in Task Scheduler.
+
+The PC must be signed in to Windows. Backend Mode does not start at the sign-in screen.
 
 ## What the team setup can do
 
@@ -85,8 +105,8 @@ for 10 minutes, then gives up. After reconnecting it continues where it stopped,
 also in the middle of sending or receiving files. A waiting job keeps its place,
 but others may go first while its PC is away.
 
-The worker stops a job when its team PC stays away for 15 minutes, or when RGB
-MoCap is closed on the worker. Run the step again to continue from the last
+The worker stops a job when its team PC stays away for 15 minutes, or when you quit
+Backend Mode on the worker. Run the step again to continue from the last
 finished part.
 
 ## Storage on the worker

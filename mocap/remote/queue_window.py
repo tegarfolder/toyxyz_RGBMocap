@@ -4,7 +4,7 @@ import threading
 
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout)
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..theme import set_appearance_style
 from . import settings
@@ -31,16 +31,17 @@ def size_text(size):
     return f'{size / 1024 ** 3:.1f} GB' if size >= 1024 ** 3 else f'{size / 1024 ** 2:.0f} MB'
 
 
-class QueueWindow(QDialog):
+class QueuePanel(QWidget):
     received = Signal(int, object)
+    answered = Signal()
 
-    def __init__(self, parent, controller):
-        super().__init__(parent)
-        self.setWindowTitle('Worker Queue')
+    def __init__(self, controller):
+        super().__init__()
         self.controller = controller
         self.lock = threading.Lock()
         self.client, self.number, self.pending = None, 0, False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.place = QLabel()
         self.place.setWordWrap(True)
         layout.addWidget(self.place)
@@ -69,16 +70,6 @@ class QueueWindow(QDialog):
         row.addWidget(self.copies, 1)
         row.addWidget(self.clear)
         layout.addLayout(row)
-        self.change = QPushButton('Settings...')
-        self.change.clicked.connect(controller.open_settings)
-        close = QPushButton('Close')
-        close.clicked.connect(self.close)
-        row = QHBoxLayout()
-        row.addWidget(self.change)
-        row.addStretch()
-        row.addWidget(close)
-        layout.addLayout(row)
-        self.resize(560, 320)
         self.received.connect(self.show_answer)
         self.timer = QTimer(self)
         self.timer.setInterval(INTERVAL)
@@ -155,12 +146,12 @@ class QueueWindow(QDialog):
         if number != self.number:
             return
         self.pending = False
-        busy = self.controller.window.busy
-        self.change.setEnabled(not busy)
-        self.change.setToolTip('Wait for the current job to finish, or cancel it, before changing the mode.' if busy else '')
+        self.answered.emit()
         if isinstance(answer, str):
-            starting = self.controller.state == 'starting' and self.controller.value['mode'] == settings.BACKEND
-            self.place.setText('Backend Mode is starting...' if starting else answer)
+            if self.controller.value['mode'] == settings.BACKEND:
+                answer = {'starting': 'Backend Mode is starting...',
+                          'failed': self.controller.message}.get(self.controller.state, answer)
+            self.place.setText(answer)
             self.fill([])
             return
         count = len(answer['jobs'])
@@ -173,7 +164,7 @@ class QueueWindow(QDialog):
         self.clear.setEnabled(stored['projects'] > 0)
 
     def fill(self, jobs):
-        from ..gui import STAGES
+        from ..stage_names import STAGES
         backend = self.controller.value['mode'] == settings.BACKEND
         self.table.setRowCount(len(jobs))
         for row, job in enumerate(jobs):
@@ -187,3 +178,29 @@ class QueueWindow(QDialog):
                     font.setBold(True)
                     item.setFont(font)
                 self.table.setItem(row, column, item)
+
+
+class QueueWindow(QDialog):
+    def __init__(self, parent, controller):
+        super().__init__(parent)
+        self.setWindowTitle('Worker Queue')
+        self.controller = controller
+        layout = QVBoxLayout(self)
+        self.panel = QueuePanel(controller)
+        self.panel.answered.connect(self.update_change)
+        layout.addWidget(self.panel, 1)
+        self.change = QPushButton('Settings...')
+        self.change.clicked.connect(controller.open_settings)
+        close = QPushButton('Close')
+        close.clicked.connect(self.close)
+        row = QHBoxLayout()
+        row.addWidget(self.change)
+        row.addStretch()
+        row.addWidget(close)
+        layout.addLayout(row)
+        self.resize(560, 320)
+
+    def update_change(self):
+        busy = self.controller.window.busy
+        self.change.setEnabled(not busy)
+        self.change.setToolTip('Wait for the current job to finish, or cancel it, before changing the mode.' if busy else '')

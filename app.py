@@ -20,6 +20,9 @@ def main():
     parser.add_argument("--smoke-camera-distance", type=float)
     parser.add_argument('--smoke-render-mode',choices=['raw','box','mixamo'],default='box',help=argparse.SUPPRESS)
     parser.add_argument('--smoke-bone-overlay',choices=['on','off'])
+    # Used by mocap/remote/startup.py for Backend Mode.
+    parser.add_argument('--background', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--at-login', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     # Give Windows a stable app identity so the taskbar uses the app icon.
     if sys.platform == "win32":
@@ -32,7 +35,6 @@ def main():
     from PySide6.QtGui import QIcon, QSurfaceFormat
     from PySide6.QtCore import Qt, QTimer
     from mocap.display_check import SOFTWARE_NOTICE, needs_software
-    from mocap.gui import MainWindow
     from mocap.theme import configure_application, load_appearance
     # QOpenGLWidget's private FBO format does not configure the top-level
     # window's composition context. Avoid blocking input on that context's
@@ -47,12 +49,28 @@ def main():
     app = QApplication(sys.argv[:1])
     app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "assets" / "rgbmocap-icon.png")))
     configure_application(app, *load_appearance())
-    window = MainWindow(args.video)
-    if software_drawing:
-        window.log.append(SOFTWARE_NOTICE)
-    window.bone_overlay.setChecked(args.smoke_bone_overlay=='on' if args.smoke_bone_overlay else args.smoke_render_mode!='raw')
-    if args.project:
-        window.load_project(args.project)
+
+    def create_window(remote=None):
+        from mocap.gui import MainWindow
+        window = MainWindow(args.video, remote)
+        if software_drawing:
+            window.log.append(SOFTWARE_NOTICE)
+        window.bone_overlay.setChecked(args.smoke_bone_overlay=='on' if args.smoke_bone_overlay else args.smoke_render_mode!='raw')
+        if args.project:
+            window.load_project(args.project)
+        app.aboutToQuit.connect(window.shutdown_preview)
+        return window
+
+    from mocap.remote import settings
+    smoke = args.smoke_screenshot or args.smoke_run_analysis or args.smoke_playback_seconds
+    if not smoke and settings.load()['mode'] == settings.BACKEND:
+        from mocap.remote.backend_window import BackendWindow
+        backend = BackendWindow(create_window)
+        backend.start(visible=not args.at_login)
+        if args.video or args.project:
+            backend.open_app()
+        return app.exec()
+    window = create_window()
     window.show()
     if not args.smoke_screenshot:
         window.remote.start()
@@ -60,7 +78,6 @@ def main():
         window.motion_view.auto_fit = False
         window.motion_view.distance = max(0.4, min(80, args.smoke_camera_distance))
         window.motion_view.update()
-    app.aboutToQuit.connect(window.shutdown_preview)
     if args.smoke_playback_seconds:
         from mocap.playback_check import schedule_check
         schedule_check(window, args.smoke_playback_seconds, args.smoke_report or Path("playback_report.json"),
@@ -97,7 +114,11 @@ def main():
             watchdog.timeout.connect(verify)
             watchdog.start()
         QTimer.singleShot(200, start_test)
-    return app.exec()
+    code = app.exec()
+    if smoke:
+        from mocap.remote import startup
+        startup.requested = False  # A check never leaves Backend Mode running.
+    return code
 
 
 if __name__ == "__main__":

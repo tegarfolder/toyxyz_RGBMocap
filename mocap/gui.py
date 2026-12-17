@@ -28,20 +28,9 @@ from .timeline import TimelineSlider
 from .preview_data import PreviewDataLoader, project_signature
 from .motion_tools import MOTION_TOOLS, selected_export, RESULTS, result_kind, result_options, result_is_current, base_result, body_result, has_handflow
 
-STAGES = {"prepare": "Prepare Video", "track": "Track Actor", "pva": "Analyze 2D", "gvhmr": "Initial 3D Reconstruction", "refine": "Refine Motion", "export": "Export", "download": "Model Manager", "diagnose": "Check System"}
+from .stage_names import STAGES
 
 from .theme import STYLE
-STAGES["mesh"] = "Prepare SMPL-X Mesh"
-STAGES['rig']='Prepare Bone Preview'
-STAGES['save_fbx']='Save FBX'
-STAGES['object_fbx']='Export Object FBX'
-STAGES['stream_reference']='Export Live Link Reference Rig'
-STAGES['copy_bvh']='Save BVH'
-STAGES['save_blend']='Save Blender Project'
-STAGES['save_blend_scene']='Save MAMMA Blender Scene'
-STAGES["footmr"] = "Refine Ankles / FootMR"
-STAGES["handflow"] = "Infer Fingers / HandFlow"
-STAGES['correct'] = 'Motion Correction'
 from .workspace_ui import build_workspace
 from .theme import set_appearance_style, theme_color, themed_colors, ui_px
 from .people_ui import PeopleWorkspace
@@ -49,22 +38,9 @@ from .face_ui import FaceWorkspace
 from .stream_ui import StreamWorkspace
 from .project_save_ui import ProjectSaving
 from .project_workspace_ui import ModelWorkspace
-STAGES.update(mamma_prepare='Prepare Multi-view Videos',mamma_masks='MAMMA Person Masks',mamma_landmarks='MAMMA Surface Landmarks',mamma_camera='MAMMA Cameras',mamma_fit='MAMMA 3D Fit',mamma_publish='MAMMA Motion Correction and Preview')
-STAGES.update(prompthmr_prepare='Prepare PromptHMR Video',prompthmr_track='PromptHMR People and Masks',prompthmr_pose='PromptHMR Camera, Keypoints and Motion',prompthmr_world='PromptHMR Shared World and Post-optimization',prompthmr_publish='PromptHMR Motion Correction and Preview')
 from .gemx_ui import GemXWorkspace
 from .first_person.workspace import FirstPersonWorkspace
-STAGES.update(flow_vidihand_camera='Estimate First-Person Camera',vidihand_track='Track Both Hands / ViDiHand2',
-              vidihand_refit='Apply First-Person Camera Tilt',
-              vidihand_publish='Prepare First-Person Hand and Head Bones',
-              vidihand_arms='Estimate First-Person Arms')
-STAGES['gemx_reconstruct']='Reconstruct Native SOMA / GEM-X'
-STAGES['gemx_correct']='Motion Correction / GEM-X'
-STAGES['save_project']='Save Project As'
-STAGES.update(people='Find People',sam31_people='Find People with SAM 3.1',person='Prepare Person Motion',face_track='Track Face')
-STAGES.update(flow_camera='Estimate Scene Camera / VGGT-Omega', flow_features='Extract Body and Hand Features / SAM', flowhmr='Reconstruct Motion / FlowHMR', flow_export='Prepare FlowHMR Preview and FBX', import_model='Import Model')
-STAGES.update(exmr_preprocess='ExMR Body, Hand and Foot Keypoints',exmr_features='ExMR Body and Hand Features',exmr='Reconstruct Motion / ExMR')
 
-STAGES.update(flow_batch='Process FlowHMR Motion',exmr_batch='Process ExMR Motion',gvhmr_batch='GVHMR Multi-person',features='GVHMR Image Observations')
 
 class ModelDownloadDialog(QDialog):
     """Readable, selectable provider instructions with bounded scrolling."""
@@ -600,7 +576,7 @@ from .object_tracking_ui import ObjectWorkspace
 
 
 class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,PromptHMRWorkspace,MammaWorkspace,CharacterWorkspace,ModelWorkspace,ProjectSaving,PeopleWorkspace,ObjectWorkspace,StreamWorkspace,FaceWorkspace,QMainWindow):
-    def __init__(self, video: Path | None = None):
+    def __init__(self, video: Path | None = None, remote=None):
         super().__init__()
         self.setWindowTitle("RGB MoCap | Motion Workspace")
         self.setMinimumSize(1100, 700)
@@ -609,7 +585,7 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
                     min(ui_px(880), max(self.minimumHeight(), available.height() - 40)))
         self.video_path = None
         from .remote.window import RemoteController
-        self.remote = RemoteController(self)
+        self.remote = RemoteController(self) if remote is None else remote.attach(self)
         self.init_mamma()
         self.project = None
         self.workspace_root=None
@@ -2448,6 +2424,9 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             else:self.load_video(Path(urls[0].toLocalFile()))
 
     def closeEvent(self, event):
+        if self.remote.keep_in_tray(self):
+            event.ignore()
+            return
         if getattr(self, '_preview_export', None) is not None:
             self._preview_export.cancel(close_window=True)
             event.ignore()

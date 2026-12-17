@@ -75,7 +75,9 @@ def normalize(value):
         mode = REMOTE  # A team PC has no AI packages to process or share.
     return dict(mode=mode if mode in MODES else OFF, worker=selected, workers=workers,
                 backend=dict(port=clean_port(backend.get('port')), key=clean_key(backend.get('key')),
-                             keep_days=clean_days(backend.get('keep_days'))))
+                             keep_days=clean_days(backend.get('keep_days')),
+                             # Start at login: None until the user has chosen.
+                             autostart=backend.get('autostart') if type(backend.get('autostart')) is bool else None))
 
 
 def load():
