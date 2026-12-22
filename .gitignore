@@ -115,3 +115,6 @@ third_party/**/.git/
 
 # Local temporary shader/kernel caches
 /temp/
+
+# Exported worker PC address and key
+*.rgbremote

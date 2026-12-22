@@ -15,6 +15,11 @@ Both PCs need the same RGB MoCap version, from the same Git repository and branc
 | Worker PC | `install.cmd`, then Model Manager | about 8 GB, plus the models | about 35 GB free for setup, plus the models |
 | Team PC | `install_team.cmd` | about 1 GB | 6 GB free for setup, about 3.5 GB used |
 
+To set up a new team PC, download
+[`Get_RGBMoCap.bat`](https://github.com/tegarfolder/toyxyz_RGBMocap/raw/main/Get_RGBMoCap.bat)
+and run it. It checks for Git and offers to install it, then downloads RGB MoCap
+into `C:\RGBMoCap`. Then run `install_team.cmd` in that folder.
+
 The team setup has the app, Blender and FFmpeg. It leaves out PyTorch and the
 other AI packages, so the PC needs no NVIDIA GPU for ExMR. The
 3D preview needs OpenGL 4.3. Use a short folder such as `C:\RGBMoCap`.
@@ -32,13 +37,25 @@ later, run `install.cmd --full`. It downloads the full installation.
 
 1. On the worker PC, open **File > Remote and Backend Mode**, choose **Backend
    Mode** and press **OK**. The small Backend Mode window replaces the app. If Windows
-   Firewall asks, allow Python on private networks. Note the address and the key.
+   Firewall asks, allow Python on private networks. Then press
+   **Export...**, save the file and copy the password.
 2. Start RGB MoCap on each team PC. With the team setup, the window for the worker
    PC opens by itself. With the full installation, open **File > Remote and Backend
-   Mode** and choose **Remote Mode**. Enter the address and the key, then press
-   **Test Connection**.
+   Mode** and choose **Remote Mode**. Press **Import...**, choose the file and enter
+   the password. RGB MoCap fills in the address, port and key and tests the
+   connection. You can also enter them by hand. Press **OK**.
 3. Choose ExMR and work as usual. The button at the top right shows the mode.
    Click it to see the worker's queue.
+
+### The settings file
+
+The `.rgbremote` file is encrypted with AES-256. Its password is random and is not
+stored in the file, so send the two separately, for example the file by email and the
+password by chat. Whoever has both can run processing on the worker PC.
+
+A team PC can also press **Export...** to pass its worker PC on. If the worker PC's
+address or key changes, export a new file and import it on each team PC. **New Key**
+on the worker PC makes all older files useless.
 
 ## Backend Mode on the worker PC
 

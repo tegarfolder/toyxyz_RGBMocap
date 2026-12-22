@@ -27,8 +27,8 @@ NOTES = {
     settings.BACKEND: 'Team PCs can use this PC for ExMR, one job at a time. A small window replaces this one, '
                       'and closing it keeps Backend Mode in the tray. This PC stays awake while the mode is on.',
 }
-TEAM_NOTE = ('This PC has the team setup. ExMR runs on the worker PC and the result comes back here. Enter the address and '
-             'key shown on the worker PC in File > Remote and Backend Mode.')
+TEAM_NOTE = ('This PC has the team setup. ExMR runs on the worker PC and the result comes back here. Import the '
+             'settings file from the worker PC, or enter its address and key.')
 FIELD = 'background:#454545; border:1px solid #242424; border-radius:3px; padding:3px 5px; min-height:20px;'
 
 
@@ -415,6 +415,17 @@ class RemoteDialog(QDialog):
         self.test_button = QPushButton('Test Connection')
         self.test_button.clicked.connect(self.test)
         form.addRow('', self.test_button)
+        self.import_button = QPushButton('Import...')
+        self.import_button.setToolTip('Fill in the worker PC from a file that was exported on another PC.')
+        self.import_button.clicked.connect(self.import_file)
+        self.export_button = QPushButton('Export...')
+        self.export_button.setToolTip('Save this worker PC in an encrypted file for another team PC.')
+        self.export_button.clicked.connect(self.export_file)
+        row = QHBoxLayout()
+        row.addWidget(self.import_button)
+        row.addWidget(self.export_button)
+        row.addStretch()
+        form.addRow('Settings file', row)
         self.test_result = QLabel()
         self.test_result.setWordWrap(True)
         self.test_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -464,6 +475,28 @@ class RemoteDialog(QDialog):
         if not key:
             raise ValueError('Enter the key shown in Backend Mode on the worker PC.')
         return dict(address=address, port=self.port.value(), key=key, name=self._worker_name)
+
+    def import_file(self):
+        from .share_window import import_worker
+        worker = import_worker(self)
+        if worker is None:
+            return
+        self.address.setCurrentText(worker['address'])
+        self.key.setText(worker['key'])  # After the address, which fills in a saved key.
+        self.port.setValue(worker['port'])
+        self._worker_name = worker['name']
+        self.test()
+
+    def export_file(self):
+        from .share_window import ExportDialog
+        try:
+            worker = self.worker()
+        except ValueError as error:
+            self.test_result.setText(str(error))
+            return
+        dialog = ExportDialog(self, worker, [worker['address']])
+        dialog.exec()
+        dialog.deleteLater()
 
     def reset_test(self, *_):
         self._test += 1  # A late answer belongs to the previous entry.

@@ -48,7 +48,7 @@ def clean_days(value):
     return value if type(value) is int and 1 <= value <= 365 else KEEP_DAYS
 
 
-def _worker(value):
+def clean_worker(value):
     if not isinstance(value, dict):
         return None
     try:
@@ -66,7 +66,7 @@ def normalize(value):
     mode = value.get('mode')
     backend = value.get('backend') if isinstance(value.get('backend'), dict) else {}
     workers = value.get('workers') if isinstance(value.get('workers'), list) else []
-    workers = [worker for worker in map(_worker, workers[:32]) if worker]
+    workers = [worker for worker in map(clean_worker, workers[:32]) if worker]
     selected = value.get('worker')
     if not any(worker['address'] == selected for worker in workers):
         selected = workers[0]['address'] if workers else ''

@@ -3,6 +3,7 @@
 This window owns the process. Closing it, or the full app opened from it, leaves
 Backend Mode running in the tray. It has no 3D view, so it needs no OpenGL.
 """
+import socket
 import threading
 import time
 
@@ -52,7 +53,10 @@ class BackendWindow(QWidget):
         self.apply_button = QPushButton('Apply')
         self.apply_button.clicked.connect(self.apply)
         row = QHBoxLayout()
+        self.export_button = QPushButton('Export...')
+        self.export_button.clicked.connect(self.export_file)
         row.addWidget(self.autostart, 1)
+        row.addWidget(self.export_button)
         row.addWidget(self.apply_button)
         inner.addLayout(row)
         self.message = QLabel()
@@ -190,7 +194,11 @@ class BackendWindow(QWidget):
     def update_apply(self):
         failed = self.controller.state in ('failed', 'off')
         self.apply_button.setText('Start Again' if failed else 'Apply')
-        self.apply_button.setEnabled(failed or self.changed_values())
+        changed = self.changed_values()
+        self.apply_button.setEnabled(failed or changed)
+        self.export_button.setEnabled(not changed)
+        self.export_button.setToolTip('Press Apply first.' if changed else
+                                      'Save the address and key in an encrypted file for the team PCs.')
 
     def save(self, mode=settings.BACKEND, **backend):
         if self.controller.window.busy and (mode != settings.BACKEND or 'port' in backend):
@@ -213,6 +221,15 @@ class BackendWindow(QWidget):
         if self.save(**value):
             self.form.key.setText(value['key'])
             self.update_apply()
+
+    def export_file(self):
+        from .server import local_addresses
+        from .share_window import ExportDialog
+        backend, name = self.controller.value['backend'], socket.gethostname()
+        worker = dict(address=name, port=backend['port'], key=backend['key'], name=name)
+        dialog = ExportDialog(self, worker, local_addresses() + [name])
+        dialog.exec()
+        dialog.deleteLater()
 
     def ask_autostart(self):
         answer = QMessageBox.question(self, NAME, 'Start Backend Mode when you sign in to Windows?\n\n'
