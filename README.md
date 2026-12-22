@@ -176,6 +176,7 @@ For scripted reconstruction, export and streaming, see the [command-line guide](
 
 To run ExMR on one worker PC for a whole team, see [Remote and Backend Mode](docs/REMOTE_MODE.md).
 The other PCs then use `install_team.cmd`, a light setup without AI packages.
+`Get_RGBMoCap.bat` checks for Git and downloads RGB MoCap onto a new team PC.
 
 ## Features
 

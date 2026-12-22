@@ -3,12 +3,13 @@
 Bone Stream: receives the RGB MoCap bone stream and bakes each person into an Action.
 Face: optional ARKit face values on each stream armature, linked to a character's shape keys.
 Retarget: retargets a baked "Person N" armature onto a Reallusion CC3/CC4, Mixamo, Mixamo Rig or Rigify rig.
-Both live in View3D > Sidebar > RGB MoCap.
+Both live in View3D > Sidebar > RGB MoCap. On a PC without RGB MoCap, the sidebar
+offers to download and install it.
 """
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 11, 0), 'category': 'Animation',
+    'version': (1, 12, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
     'description': 'Receive and bake the RGB MoCap bone and face stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
@@ -17,16 +18,18 @@ from hashlib import sha256
 from array import array
 import json
 import math
+import os
 import re
 import socket
 import struct
+import sys
 import time
 
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 PORT = 49168
@@ -1222,6 +1225,110 @@ class RGBMOCAP_OT_BoneStreamBake(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# RGB MoCap on this PC ---------------------------------------------------------------
+# The stream comes only from this PC, so the add-on offers to get RGB MoCap when it
+# finds no installation. Get_RGBMoCap.bat ships in the add-on ZIP.
+
+APP_FOLDER = r'C:\RGBMoCap'  # Where Get_RGBMoCap.bat downloads it.
+GET_SCRIPT = 'Get_RGBMoCap.bat'
+_app = [0.0, None]
+
+
+def app_folder_setting(context):
+    addon = context.preferences.addons.get(__name__)
+    return bpy.path.abspath(addon.preferences.app_folder) if addon and addon.preferences else ''
+
+
+def app_state(context):
+    """'installed', 'downloaded' or 'missing'; None where RGB MoCap does not run."""
+    if sys.platform != 'win32':
+        return None
+    now = time.monotonic()
+    if now - _app[0] > 3:  # The panel redraws often; look at the disk now and then.
+        menu = os.path.join(os.environ.get('APPDATA', ''), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'RGB MoCap.lnk')
+        folders = [f for f in (app_folder_setting(context), APP_FOLDER) if f]
+        if os.path.isfile(menu) or any(os.path.isfile(os.path.join(f, 'SETUP_RECEIPT.json')) for f in folders):
+            state = 'installed'
+        elif os.path.isfile(os.path.join(APP_FOLDER, 'install_team.cmd')):
+            state = 'downloaded'
+        else:
+            state = 'missing'
+        _app[:] = now, state
+    return _app[1]
+
+
+def open_window(operator, path, done, missing):
+    """Run a setup script in its own console window, where it asks its questions."""
+    if not os.path.isfile(path):
+        operator.report({'ERROR'}, missing)
+        return {'CANCELLED'}
+    try:
+        os.startfile(path)
+    except OSError as error:
+        operator.report({'ERROR'}, f'Could not start {os.path.basename(path)}: {error}')
+        return {'CANCELLED'}
+    _app[0] = 0.0  # Look again once the window is done.
+    operator.report({'INFO'}, done)
+    return {'FINISHED'}
+
+
+class RGBMOCAP_Preferences(AddonPreferences):
+    bl_idname = __name__
+    app_folder: StringProperty(
+        name='RGB MoCap Folder', subtype='DIR_PATH',
+        description='Set this when RGB MoCap is installed somewhere other than C:\\RGBMoCap')
+
+    def draw(self, context):
+        self.layout.prop(self, 'app_folder')
+        _app[0] = 0.0
+
+
+class RGBMOCAP_OT_GetApp(Operator):
+    bl_idname = 'rgbmocap_bone_stream.get_app'
+    bl_label = 'Get RGB MoCap'
+    bl_description = ('Download RGB MoCap into C:\\RGBMoCap. A window opens: it checks for Git, '
+                      'asks before installing it, and shows the download')
+
+    @classmethod
+    def poll(cls, context):
+        return sys.platform == 'win32'
+
+    def execute(self, context):
+        return open_window(self, os.path.join(os.path.dirname(os.path.abspath(__file__)), GET_SCRIPT),
+                           'Follow the window that opened. Then press Install RGB MoCap here.',
+                           f'{GET_SCRIPT} is missing from this add-on. Install the add-on again from its ZIP.')
+
+
+class RGBMOCAP_OT_InstallApp(Operator):
+    bl_idname = 'rgbmocap_bone_stream.install_app'
+    bl_label = 'Install RGB MoCap'
+    bl_description = 'Run the team setup in C:\\RGBMoCap. A window opens and shows its progress'
+
+    @classmethod
+    def poll(cls, context):
+        return sys.platform == 'win32'
+
+    def execute(self, context):
+        return open_window(self, os.path.join(APP_FOLDER, 'install_team.cmd'),
+                           'Follow the window that opened. Then start RGB MoCap from the Start menu.',
+                           'install_team.cmd was not found in C:\\RGBMoCap. Press Get RGB MoCap again.')
+
+
+def draw_app_offer(layout, context):
+    state = None if receiver.sock else app_state(context)
+    if state not in ('missing', 'downloaded'):
+        return
+    box = layout.box()
+    if state == 'missing':
+        box.label(text='RGB MoCap is not on this PC.', icon='INFO')
+        box.operator('rgbmocap_bone_stream.get_app', icon='IMPORT')
+    else:
+        box.label(text='RGB MoCap is downloaded.', icon='INFO')
+        box.operator('rgbmocap_bone_stream.install_app', icon='SETTINGS')
+    row = box.row()
+    row.operator('preferences.addon_show', text='Installed Elsewhere?', icon='PREFERENCES').module = __name__
+
+
 class RGBMOCAP_PT_BoneStream(bpy.types.Panel):
     bl_label = 'RGB MoCap Bone Stream'
     bl_idname = 'RGBMOCAP_PT_bone_stream'
@@ -1232,6 +1339,7 @@ class RGBMOCAP_PT_BoneStream(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        draw_app_offer(layout, context)
         layout.prop(context.window_manager, 'rgbmocap_bone_stream_port')
         layout.operator('rgbmocap_bone_stream.disconnect' if receiver.sock else 'rgbmocap_bone_stream.connect')
         layout.operator('rgbmocap_bone_stream.bake')
@@ -1538,12 +1646,34 @@ def rigify_profile(TB):
     controls = [(c, O + o) for c, o in controls if c in TB and O + o in mapped]
     if not any(c == "torso" for c, _ in controls):
         raise RuntimeError("Rigify rig has no 'torso' control.")
-    return dict(kind="RIGIFY", label="Rigify (FK controls)", prefix=O, hip=O + "spine",
+    return dict(kind="RIGIFY", label="Rigify", prefix=O, hip=O + "spine",
                 lthigh=O + "thigh.L", rthigh=O + "thigh.R", map=pairs, skipped=skipped,
                 legs=legs, twist=[], clav=_clavicles(pairs, ("LeftShoulder", "RightShoulder")),
                 spine=[O + n for n in ("spine.001", "spine.002", "spine.003", "spine.004")],
                 feet=[n for lg in legs for n in lg[3:5]], vparent=vparent, controls=controls,
-                root_ctrl="torso", fk_switch=[(n, "IK_FK", 1.0) for n in RIGIFY_IK_FK])
+                root_ctrl="torso", fk_switch=[(n, "IK_FK", 1.0) for n in RIGIFY_IK_FK],
+                ik_limbs=rigify_ik_limbs(TB, mapped))
+
+
+def rigify_ik_limbs(TB, mapped):
+    """IK controls of each limb the rig has: `end` places the hand/foot, `pole` or the roll of
+    `base` aims the elbow/knee, `still` are extra foot/wrist controls that must stay at rest."""
+    out = []
+    for x in ("L", "R"):
+        for up, low, tip, toe in (("upper_arm", "forearm", "hand", None), ("thigh", "shin", "foot", "toe")):
+            org = tuple(f"ORG-{n}.{x}" for n in (up, low, tip))
+            end, base = f"{tip}_ik.{x}", f"{up}_ik.{x}"
+            if end not in TB or base not in TB or f"{up}_parent.{x}" not in TB or not mapped.issuperset(org):
+                continue
+            pole = f"{up}_ik_target.{x}"
+            toe_ctrl, toe_org = (f"{toe}_ik.{x}", f"ORG-{toe}.{x}") if toe else (None, None)
+            out.append(dict(org=org, end=end, base=base, switch=f"{up}_parent.{x}",
+                            chain=[n for n in (base, f"MCH-{low}_ik.{x}") if n in TB],
+                            pole=pole if pole in TB else None,
+                            toe=(toe_ctrl, toe_org) if toe and toe_ctrl in TB and toe_org in mapped else None,
+                            still=[n for n in (f"foot_heel_ik.{x}", f"foot_spin_ik.{x}", f"hand_ik_wrist.{x}")
+                                   if n in TB and n.startswith(tip)]))
+    return out
 
 
 MIXAMO_RIG_SWITCH = ("Ctrl_Hand_IK_Left", "Ctrl_Hand_IK_Right", "Ctrl_Foot_IK_Left", "Ctrl_Foot_IK_Right")
@@ -1940,6 +2070,102 @@ def _control_levels(T, ctrl):
     return [groups[d] for d in sorted(groups)]
 
 
+def _limb_frame(axis, side):
+    """Rotation whose Y is the limb's line (shoulder to wrist, hip to ankle) and whose Z is the
+    part of `side` at right angles to it (where the elbow or knee points)."""
+    y = axis.normalized()
+    z = (side - y * side.dot(y)).normalized()
+    return Matrix((y.cross(z), y, z)).transposed()
+
+
+class _IKLimb:
+    """Poses one limb's IK controls so the limb matches the FK pose the rig is in.
+
+    IK bends a limb as a hinge, so shoulder, elbow, wrist and hand (hip, knee, ankle and foot)
+    match the FK pose, while the roll of the upper and lower bone follows the bend."""
+
+    def __init__(self, T, spec):
+        # Call with every control at rest and the rig evaluated.
+        PB, TB = T.pose.bones, T.data.bones
+        self.PB, self.spec = PB, spec
+        a, b, c = (TB[n].head_local.copy() for n in spec["org"])
+        self.end_rest = PB[spec["end"]].matrix.to_3x3().normalized()
+        self.end_off = PB[spec["end"]].matrix.translation - c
+        self.org_inv = {n: TB[n].matrix_local.to_3x3().normalized().inverted() for n in spec["org"]}
+        # The base control before IK bends it: its parent's pose and its own rest offset.
+        base = TB[spec["base"]]
+        rest = ((PB[base.parent.name].matrix @ base.parent.matrix_local.inverted() @ base.matrix_local)
+                if base.parent else base.matrix_local).to_3x3().normalized()
+        # Where the elbow/knee points at rest: at the pole control, else along the rest bend.
+        axis = c - a
+        side = (PB[spec["pole"]].matrix.translation if spec["pole"] else b) - b
+        side -= axis * side.dot(axis) / axis.length_squared
+        if side.length < 1e-4 * axis.length:
+            side = b - a - axis * (b - a).dot(axis) / axis.length_squared
+        self.length = (b - a).length + (c - b).length
+        self.side = side.normalized() if side.length > 1e-6 * self.length else rest.col[2].copy()
+        self.pole_dist = max((PB[spec["pole"]].matrix.translation - b).length if spec["pole"] else 0.0,
+                             0.5 * self.length)
+        self.base_rest = _limb_frame(axis, self.side).inverted() @ rest
+        if spec["toe"]:
+            ctrl, org = spec["toe"]
+            self.toe_rest = TB[org].matrix_local.to_3x3().normalized().inverted() \
+                @ PB[ctrl].matrix.to_3x3().normalized()
+
+    def set_end(self):
+        PB, spec = self.PB, self.spec
+        up, low, tip = spec["org"]
+        self.a, self.b, self.c = (PB[n].matrix.translation.copy() for n in spec["org"])
+        turn = {n: PB[n].matrix.to_3x3().normalized() @ self.org_inv[n] for n in (up, tip)}
+        PB[spec["end"]].matrix = Matrix.LocRotScale(
+            self.c + turn[tip] @ self.end_off, (turn[tip] @ self.end_rest).to_quaternion(), None)
+        # Aim at the elbow/knee itself. A nearly straight limb has no clear bend direction (it
+        # would spin with tracking noise), so there it fades to where the upper bone's roll points.
+        axis = self.c - self.a
+        bend = self.b - self.a
+        bend -= axis * bend.dot(axis) / max(axis.length_squared, 1e-12)
+        rolled = turn[up] @ self.side
+        rolled -= axis * rolled.dot(axis) / max(axis.length_squared, 1e-12)
+        w = min(max((bend.length / self.length - 0.01) / 0.05, 0.0), 1.0)
+        w = w * w * (3.0 - 2.0 * w)
+        aim = bend.normalized() * w + rolled.normalized() * (1.0 - w)
+        self.aim = (aim if aim.length > 1e-3 else rolled).normalized()
+
+    def set_rest(self):
+        """The controls that hang from the end control; call after the rig is evaluated again."""
+        PB, spec = self.PB, self.spec
+        base = PB[spec["base"]]
+        self.roll = (_limb_frame(self.c - self.a, self.aim) @ self.base_rest).to_quaternion()
+        base.matrix = Matrix.LocRotScale(base.matrix.translation, self.roll, None)
+        base.location = (0.0, 0.0, 0.0)
+        if spec["pole"]:
+            pole = PB[spec["pole"]]
+            pole.matrix = Matrix.LocRotScale(self.b + self.aim * self.pole_dist,
+                                             pole.matrix.to_quaternion(), None)
+        if spec["toe"]:
+            ctrl, org = spec["toe"]
+            q = (PB[org].matrix.to_3x3().normalized() @ self.toe_rest).to_quaternion()
+            PB[ctrl].matrix = Matrix.LocRotScale(PB[ctrl].matrix.translation, q, None)
+            PB[ctrl].location = (0.0, 0.0, 0.0)
+
+    def fix_roll(self):
+        """Without a pole target the solver bends a little beside the base control's plane: turn
+        the control by the angle the elbow/knee is off. Call after the rig is evaluated again."""
+        chain = self.spec["chain"]
+        if len(chain) < 2:
+            return
+        axis = (self.c - self.a).normalized()
+        got = self.PB[chain[1]].matrix.translation - self.a
+        got -= axis * got.dot(axis)
+        if got.length < 1e-3 * self.length:
+            return
+        off = math.atan2(got.cross(self.aim).dot(axis), got.dot(self.aim))
+        self.roll = Quaternion(axis, off) @ self.roll
+        base = self.PB[self.spec["base"]]
+        base.matrix = Matrix.LocRotScale(base.matrix.translation, self.roll, None)
+        base.location = (0.0, 0.0, 0.0)
+
+
 def bake_controls(T, prof, mats, write, cfg, progress=None):
     """Key the FK controls of a control rig (Rigify, Mixamo Rig) so the bones they drive follow
     the solved rotations in `mats` ([(armature-space 3x3 per solved bone, hip position)] per
@@ -1950,11 +2176,21 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
     is set after the controls it depends on (one rig evaluation per level), with a second
     pass only on frames where a control is not exact after the first. The root control's pivot need not be the
     pelvis (Rigify hangs it below the torso pivot), so the root control is then moved until
-    the solved hip bone sits on the solved hip position."""
+    the solved hip bone sits on the solved hip position.
+
+    With limb_mode IK (Rigify), the IK controls of the arms and legs are then matched to that FK
+    pose and keyed too, and the limbs are left switched to IK. The FK keys stay, so the rig's
+    IK-FK sliders work in both directions."""
     vl = bpy.context.view_layer
     PB, TB = T.pose.bones, T.data.bones
     ctrl = [(c, o) for c, o in prof["controls"] if o in mats[0][0]]
     names = {c for c, _ in ctrl}
+    ik_specs = prof.get("ik_limbs", []) if cfg.get("limb_mode", "FK") == "IK" else []
+    if cfg.get("limb_mode", "FK") == "IK" and "ik_limbs" in prof and not ik_specs:
+        raise RuntimeError("This Rigify rig has no IK controls for the arms and legs. Set Limbs to FK.")
+    ik_rot = [n for sp in ik_specs for n in (sp["end"], sp["base"], sp["toe"] and sp["toe"][0]) if n]
+    ik_loc = [n for sp in ik_specs for n in (sp["end"], sp["pole"]) if n]
+    ik_set = set(ik_rot) | set(ik_loc) | {n for sp in ik_specs for n in sp["still"]}
     hip = prof["hip"]
     root = prof["root_ctrl"]
 
@@ -1966,19 +2202,39 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
         if pb is not None and prop in pb.keys():
             pb[prop] = value
             fk.append(f"{prop} = {value:g}")
-    kept = {} if cfg["reset_other"] else {pb.name: pb.matrix_basis.copy() for pb in PB if pb.name not in names}
+    use_pole = bool(cfg.get("ik_pole", True))
+    for sp in ik_specs:
+        pb = PB[sp["switch"]]
+        if "pole_vector" in pb.keys():
+            pb["pole_vector"] = type(pb["pole_vector"])(use_pole and bool(sp["pole"]))
+        # Rigify's stretchy IK also squashes: it shortens a limb it could bend, which moves the
+        # elbow or knee by centimetres. Without stretch the limb keeps its length.
+        stretch = bool(cfg.get("ik_stretch", False))
+        if "IK_Stretch" in pb.keys():
+            pb["IK_Stretch"] = type(pb["IK_Stretch"])(stretch)
+        for n in sp["chain"]:
+            if not stretch:
+                PB[n].ik_stretch = 0.0
+            elif PB[n].ik_stretch == 0.0:
+                PB[n].ik_stretch = 0.1          # Rigify's own value
+    if ik_specs:
+        T.update_tag()
+    kept = {} if cfg["reset_other"] else {pb.name: pb.matrix_basis.copy() for pb in PB
+                                              if pb.name not in names and pb.name not in ik_set}
     for pb in PB:
         pb.matrix_basis = Matrix.Identity(4)
     meshes = [o for o in bpy.data.objects if o.type == "MESH"
               and any(md.type == "ARMATURE" and md.object == T for md in o.modifiers)]
     mods = [(md, md.show_viewport) for o in meshes for md in o.modifiers if md.type == "ARMATURE"]
-    vals = {c: [] for c in names}
+    vals = {c: [] for c in [*names, *ik_rot]}
     tloc = []
+    lvals = {c: [] for c in ik_loc}
     try:
         for md, _ in mods:                      # skip mesh deformation while solving (speed)
             md.show_viewport = False
         vl.update()
         crest = {c: PB[c].matrix.to_3x3().normalized() for c in names}
+        ik = [_IKLimb(T, sp) for sp in ik_specs]
         orest_inv = {o: TB[o].matrix_local.to_3x3().normalized().inverted() for _, o in ctrl}
         torso, org = PB[root], PB[hip]
         t_rest, h_rest = torso.matrix.translation.copy(), TB[hip].head_local.copy()
@@ -2015,7 +2271,22 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
                 vl.update()
                 updates += 1
             offset = t_loc - (t_rest + (hip_pos - h_rest))
-            for c in names:
+            if ik:
+                for limb in ik:
+                    limb.set_end()
+                vl.update()
+                updates += 1
+                for limb in ik:
+                    limb.set_rest()
+                loose = [limb for limb in ik if not (use_pole and limb.spec["pole"])]
+                for _ in range(2 if loose else 0):
+                    vl.update()
+                    updates += 1
+                    for limb in loose:
+                        limb.fix_roll()
+                for c in ik_loc:
+                    lvals[c].append(tuple(PB[c].location))
+            for c in vals:
                 pb = PB[c]
                 if pb.rotation_mode == "QUATERNION":
                     v = pb.rotation_quaternion.copy()
@@ -2036,17 +2307,26 @@ def bake_controls(T, prof, mats, write, cfg, progress=None):
     finally:
         for md, v in mods:
             md.show_viewport = v
-    for c in sorted(names):
+    for c in sorted(vals):
         path = "rotation_quaternion" if PB[c].rotation_mode == "QUATERNION" else "rotation_euler"
         for j in range(len(vals[c][0])):
             write(f'pose.bones["{c}"].{path}', j, [v[j] for v in vals[c]], c)
     for j in range(3):
         write(f'pose.bones["{root}"].location', j, [v[j] for v in tloc], root)
-    out = {"controls keyed": len(names),
+    for c in ik_loc:
+        for j in range(3):
+            write(f'pose.bones["{c}"].location', j, [v[j] for v in lvals[c]], c)
+    out = {"controls keyed": len(names | set(ik_rot) | set(ik_loc)),
            "rig updates": f"{updates / max(len(mats), 1):.1f}/frame ({len(levels)} levels, "
                           f"2nd pass on {second} frames)"}
     if fk:
         out["limbs"] = f"FK ({fk[0]})"
+    if ik:
+        poles = sum(bool(use_pole and sp["pole"]) for sp in ik_specs)
+        for sp in ik_specs:                     # the limbs were solved in FK; now show the IK
+            PB[sp["switch"]]["IK_FK"] = 0.0
+        T.update_tag()
+        out["limbs"] = f"IK ({len(ik)} limbs, {poles} with pole targets; FK keyed too)"
     return out
 
 
@@ -2457,7 +2737,19 @@ class RGBRT_Props(PropertyGroup):
         ("CC3", "Bone CC3", "Reallusion Character Creator 3/4 rig (CC_Base_ bones)"),
         ("MIXAMO", "Bone Mixamo", "Mixamo rig (mixamorig: bones)"),
         ("MIXAMO_RIG", "RIG Mixamo", "Control rig made by the Mixamo Rig add-on: keys the FK controls (Ctrl_*)"),
-        ("RIGIFY", "RIG CC3 Rigify", "Generated Rigify rig: keys the FK controls (torso, spine, limbs, fingers)")))
+        ("RIGIFY", "RIG CC3 Rigify", "Generated Rigify rig: keys the torso, spine, limb (FK or IK) and "
+                                      "finger controls")))
+    limb_mode: EnumProperty(name="Limbs", default="FK", items=(
+        ("FK", "FK", "Key the FK controls of the arms and legs and switch the limbs to FK"),
+        ("IK", "IK", "Key the hand, foot, elbow and knee IK controls and switch the limbs to IK. "
+                     "The FK controls are keyed too, so the rig's IK-FK sliders still work")))
+    ik_pole: BoolProperty(name="Pole Targets", default=True,
+                          description="Aim elbows and knees with the pole target controls. Off: with "
+                                      "the roll of the upper arm and thigh IK controls")
+    ik_stretch: BoolProperty(name="IK Stretch", default=False,
+                             description="Let arms and legs stretch when a hand or foot is pulled out of "
+                                         "reach. Rigify's stretch also shortens bent limbs a little, so "
+                                         "elbows and knees end up a few centimetres off the captured pose")
     action_name: StringProperty(name="Action", default="",
                                 description="Name of the new action. Empty: <target>_RGBMoCap_<source>")
     root_motion: EnumProperty(name="Root Motion", default="FULL", items=(
@@ -2603,6 +2895,7 @@ class RGBRT_OT_retarget(Operator):
             "action_name", "root_motion", "facing", "use_source_range", "frame_start", "frame_end",
             "foot_fix", "plant_on", "plant_off", "smooth", "twist", "upper_1", "upper_2",
             "lower_1", "lower_2", "spine_mode", "leg_mode", "foot_mode", "finger_limits", "shoulder_mode", "shoulder_lift", "reset_other",
+            "limb_mode", "ik_pole", "ik_stretch",
             "set_scene_range")}
         wm = context.window_manager
         wm.progress_begin(0, 100)
@@ -2683,6 +2976,13 @@ class RGBRT_PT_main(Panel):
         col.separator()
         row = line("Action")
         row.prop(p, "action_name", text="", placeholder="auto")
+        if prof and prof["kind"] == "RIGIFY":
+            row = line("Limbs")
+            row.prop(p, "limb_mode", expand=True)
+            if p.limb_mode == "IK":
+                row = line("")
+                row.prop(p, "ik_pole", toggle=True)
+                row.prop(p, "ik_stretch", toggle=True)
         row = line("Root")
         row.prop(p, "root_motion", text="")
         row = line("Facing")
@@ -2803,7 +3103,7 @@ class RGBRT_PT_result(Panel):
             col.label(text=line)
 
 
-CLASSES = (RGBMOCAP_OT_BoneStreamConnect, RGBMOCAP_OT_BoneStreamDisconnect,
+CLASSES = (RGBMOCAP_Preferences, RGBMOCAP_OT_GetApp, RGBMOCAP_OT_InstallApp, RGBMOCAP_OT_BoneStreamConnect, RGBMOCAP_OT_BoneStreamDisconnect,
            RGBMOCAP_OT_BoneStreamClean, RGBMOCAP_OT_BoneStreamBake, RGBMOCAP_PT_BoneStream,
            RGBMOCAP_FaceProps, RGBMOCAP_OT_FaceLink, RGBMOCAP_OT_FaceUnlink, RGBMOCAP_OT_FaceBake,
            RGBMOCAP_PT_BoneStreamFace)

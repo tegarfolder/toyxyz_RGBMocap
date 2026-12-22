@@ -1257,7 +1257,11 @@ Relative depth and contacts between people are estimates; collision avoidance is
 2. Open the menu in the upper-right corner of **Add-ons**, choose **Install from Disk**, select the ZIP, and enable **RGB MoCap Bone Stream**. Keep the ZIP intact for installation.
 3. In RGB MoCap, open a project with prepared offline motion. In the left **Stream** tab, choose **Blender** and check the people to send. The default target is **None**. The Stream checkboxes are independent of the **Track** tab's visibility checkboxes.
    People with saved takes stay in the list while their stream skeletons are unavailable. Use **Prepare Stream Previews** to rebuild missing skeletons for the selected result from saved motion. The Stream checkboxes stay selected while the scene refreshes. If a take still needs Motion Correction, apply it in People or choose a result that has been prepared.
-4. In Blender's 3D Viewport, press **N**, open **RGB MoCap > RGB MoCap Bone Stream**, and click **Connect**. The default port is **49168**. Play or scrub the RGB MoCap timeline to update the armatures. The stream is tied to the Blender scene and view layer used when connecting. Returning to them resumes the preview.
+4. In Blender's 3D Viewport, press **N**, open **RGB MoCap > RGB MoCap Bone Stream**, and click **Connect**. RGB MoCap must run on the same PC. The default port is **49168**. Play or scrub the RGB MoCap timeline to update the armatures. The stream is tied to the Blender scene and view layer used when connecting. Returning to them resumes the preview.
+
+If RGB MoCap is not on that PC, the panel shows **Get RGB MoCap**. It opens a window that checks for Git, asks before
+installing it, and downloads RGB MoCap into `C:\RGBMoCap`. Then press **Install RGB MoCap** to run the team setup.
+If RGB MoCap is installed in another folder, press **Installed Elsewhere?** and set that folder.
 
 ![Blender viewport with a streamed armature and the RGB MoCap Bone Stream panel showing Port, Disconnect, Bake, and Clean](images/blender-bone-stream-ui.png)
 
@@ -1301,7 +1305,13 @@ The same add-on has a **Retarget** panel below the stream panel. It copies a bak
 
 **Foot Contact** keeps planted feet on the floor. **Twist Bones (CC3)** spreads limb roll over the CC twist bones. **Body Parts** chooses, per body part, between **Match Rest** (keep the target's rest shape and add the source movement, the default) and **Match Direction** (copy the source bone directions). For **Legs**, Match Rest avoids bowed legs: the RGB MoCap knee joints sit wider than its hips and ankles, so copying the thigh and shin directions bends a straight-legged character outward at the knees. **Finger Limits** (on by default) keeps finger joints inside natural ranges when the hand tracking bends them too far, for example a knuckle at 135 degrees. The extra curl moves to the next joint, so the finger still closes and the fingertip keeps its direction. Joints inside the range are not changed. **Last Result** summarizes the latest run.
 
-For a Rigify rig, pick the generated rig (with `ORG-`, `DEF-` and control bones), not the metarig. The motion is keyed on the FK controls: torso, hips, the FK spine, neck, head, shoulders, the arm and leg FK chains, toes and fingers. Retarget switches the arms and legs to FK (`IK_FK` = 1), so the IK controls do not show this motion. Face controls are not keyed. Baking a Rigify rig is slower than CC3 or Mixamo, about 50 seconds for 200 frames.
+For a Rigify rig, pick the generated rig (with `ORG-`, `DEF-` and control bones), not the metarig. The motion is keyed on the FK controls: torso, hips, the FK spine, neck, head, shoulders, the arm and leg FK chains, toes and fingers. **Limbs** chooses how the arms and legs are left. Face controls are not keyed. Baking a Rigify rig is slower than CC3 or Mixamo, about 50 seconds for 200 frames.
+
+- **FK** (default) switches the arms and legs to FK (`IK_FK` = 1), so the IK controls do not show this motion.
+- **IK** also keys the hand, foot, toe, elbow and knee IK controls and switches the arms and legs to IK (`IK_FK` = 0). Hands, feet, elbows and knees keep the captured positions; the roll of the upper arm, forearm, thigh and shin follows the bend, so it can differ from FK. The FK controls are keyed too, so the rig's IK-FK sliders work in both directions.
+  - **Pole Targets** (on) aims elbows and knees with the pole target controls. Turn it off to aim them with the roll of the upper arm and thigh IK controls.
+  - **IK Stretch** (off) lets a limb stretch when you pull a hand or foot out of reach. It also moves elbows and knees a few centimetres away from the captured pose, because Rigify's stretch shortens bent limbs. While it is off, Retarget turns stretch off on the rig itself (`IK_Stretch` = 0 and the IK bones' own stretch); to get it back, retarget in IK with **IK Stretch** on.
+  - Set the rig's IK parent and pole parent before you retarget. Changing them afterwards moves the keyed controls.
 
 For a control rig made by the Mixamo Rig add-on (`Ctrl_Master`, `Ctrl_Hips` and other `Ctrl_` bones), choose the rig itself as **Target**; **Rig** detects it as **RIG Mixamo**. The motion is solved on the `mixamorig:` bones and keyed on the FK controls: `Ctrl_Hips` (rotation and position), the spine, neck, head, shoulders, the arm and leg FK chains, toes and fingers. Retarget switches the arms and legs to FK (`ik_fk_switch` = 1), so the IK controls do not show this motion. To key the `mixamorig:` bones directly instead, choose **Bone Mixamo**.
 
