@@ -9,7 +9,7 @@ offers to download and install it.
 
 bl_info = {
     'name': 'RGB MoCap Bone Stream', 'blender': (4, 5, 0),
-    'version': (1, 12, 0), 'category': 'Animation',
+    'version': (1, 13, 0), 'category': 'Animation',
     'location': 'View3D > Sidebar > RGB MoCap',
     'description': 'Receive and bake the RGB MoCap bone and face stream, then retarget it to CC3/CC4, Mixamo, Mixamo Rig or Rigify rigs',
 }
@@ -1340,7 +1340,13 @@ class RGBMOCAP_PT_BoneStream(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         draw_app_offer(layout, context)
-        layout.prop(context.window_manager, 'rgbmocap_bone_stream_port')
+        wm = context.window_manager
+        row = layout.row(align=True)
+        field = row.row(align=True)
+        field.enabled = not wm.rgbmocap_bone_stream_port_lock
+        field.prop(wm, 'rgbmocap_bone_stream_port')
+        row.prop(wm, 'rgbmocap_bone_stream_port_lock', text='',
+                 icon='LOCKED' if wm.rgbmocap_bone_stream_port_lock else 'UNLOCKED')
         layout.operator('rgbmocap_bone_stream.disconnect' if receiver.sock else 'rgbmocap_bone_stream.connect')
         layout.operator('rgbmocap_bone_stream.bake')
         clean_row = layout.row()
@@ -2755,7 +2761,7 @@ class RGBRT_Props(PropertyGroup):
     root_motion: EnumProperty(name="Root Motion", default="FULL", items=(
         ("FULL", "Full", "Keep travel and height of the hips"),
         ("IN_PLACE", "In Place", "Keep hip height only; remove horizontal travel")))
-    facing: EnumProperty(name="Facing", default="SOURCE", items=(
+    facing: EnumProperty(name="Facing", default="START", items=(
         ("SOURCE", "Source", "Keep the heading the person had in the video (relative to the rig)"),
         ("START", "Rig (Start)", "Turn the whole motion around the vertical so the hips face the "
                                  "rig's forward direction at the first frame"),
@@ -3118,6 +3124,9 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.rgbmocap_bone_stream_port = bpy.props.IntProperty(
         name='Port', default=PORT, min=1024, max=65535, options={'SKIP_SAVE'})
+    bpy.types.WindowManager.rgbmocap_bone_stream_port_lock = BoolProperty(
+        name='Lock Port', default=True, options={'SKIP_SAVE'},
+        description='Keep the port from being changed. Turn off to enter another port')
     bpy.app.handlers.load_pre.append(before_load)
     bpy.app.handlers.undo_post.append(after_undo)
     bpy.app.handlers.redo_post.append(after_undo)
@@ -3136,6 +3145,7 @@ def unregister():
     bpy.app.handlers.load_pre.remove(before_load)
     bpy.app.handlers.undo_post.remove(after_undo)
     bpy.app.handlers.redo_post.remove(after_undo)
+    del bpy.types.WindowManager.rgbmocap_bone_stream_port_lock
     del bpy.types.WindowManager.rgbmocap_bone_stream_port
     if hasattr(bpy.types.Scene, 'rgbmocap_face'):
         del bpy.types.Scene.rgbmocap_face

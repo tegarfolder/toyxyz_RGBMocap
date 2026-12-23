@@ -59,6 +59,8 @@ def main():
         if args.project:
             window.load_project(args.project)
         app.aboutToQuit.connect(window.shutdown_preview)
+        if not smoke:
+            window.start_blender_stream()
         return window
 
     from mocap.remote import settings

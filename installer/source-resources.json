@@ -119,8 +119,8 @@
     },
     {
       "path": "blender_addon/rgbmocap_bone_stream.zip",
-      "bytes": 40451,
-      "sha256": "e60c313aa51298e1c141bd06222c42d41323cfa53ef419fb86a76dbfc97d70ed"
+      "bytes": 40592,
+      "sha256": "e8c256aca03cade2e34714753605aaeddc9e0ac3af9a381e5ce3e736affdac5b"
     },
     {
       "path": "third_party/ue5_mannequin/NOTICE.md",

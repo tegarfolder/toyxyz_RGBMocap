@@ -2036,8 +2036,6 @@ class MainWindow(FirstPersonWorkspace,PreviewExportWorkspace,GemXWorkspace,Promp
             self.update_readiness()
 
     def cancel_job(self):
-        self._stream_timer.stop()
-        self.close_stream()
         if self.character_process is not None:
             self.cancel_character();return
         if self.current_stage=='save_project' and getattr(self,'_project_save_request',None):

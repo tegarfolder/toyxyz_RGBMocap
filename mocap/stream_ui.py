@@ -3,13 +3,15 @@ from hashlib import sha256
 import json
 from queue import Empty
 
-from PySide6.QtCore import QSignalBlocker, QTimer, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, QTimer, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from .bone_stream import BoneStream, MAX_ACTORS, MAX_BAKE_FRAMES, PORT
 from .local_choices import remember, restore
 from .paths import ROOT
+from .theme import ui_px
 from .unreal_stream import UnrealStream, subject_name
 from .unreal_bake import BakeFace, BakeTake
 
@@ -36,7 +38,18 @@ class StreamWorkspace:
         port_controls.setContentsMargins(0, 0, 0, 0)
         port_controls.setSpacing(4)
         port_label = QLabel('Port')
-        port_controls.addWidget(port_label)
+        self.stream_port_lock = QPushButton()
+        self.stream_port_lock.setObjectName('portLock')
+        self.stream_port_lock.setCheckable(True)
+        self.stream_port_lock.setFlat(True)
+        self.stream_port_lock.setFixedSize(ui_px(22), ui_px(22))
+        self.stream_port_lock.setIconSize(QSize(ui_px(14), ui_px(14)))
+        self.stream_port_lock.setStyleSheet('QPushButton#portLock { padding:0; }')
+        label_row = QHBoxLayout()
+        label_row.addWidget(port_label)
+        label_row.addWidget(self.stream_port_lock)
+        label_row.addStretch(1)
+        port_controls.addLayout(label_row)
         port_row = QHBoxLayout()
         self.stream_port = QSpinBox()
         self.stream_port.setRange(1024, 65535)
@@ -46,12 +59,14 @@ class StreamWorkspace:
         self.stream_port.setToolTip('Match this port in Blender. Press Enter or leave the field to apply.')
         port_label.setBuddy(self.stream_port)
         port_row.addWidget(self.stream_port, 1)
-        reset_port = QPushButton('Reset')
+        self.stream_port_reset = reset_port = QPushButton('Reset')
         reset_port.setAccessibleName('Reset Blender stream port')
         reset_port.setToolTip(f'Restore the default Blender stream port ({PORT}).')
         reset_port.clicked.connect(self.reset_stream_port)
         port_row.addWidget(reset_port)
         port_controls.addLayout(port_row)
+        self.stream_port_lock.toggled.connect(self.stream_port_locked)
+        self.stream_port_lock.setChecked(True)
         self.stream_face = QCheckBox('Stream face')
         self.stream_face.setAccessibleName('Stream face to Blender')
         self.stream_face.setToolTip('Also send saved Track Face expressions (52 ARKit values) for each person. '
@@ -154,6 +169,19 @@ class StreamWorkspace:
     def blender_face_enabled(self):
         return self.stream_target.currentIndex() == 1 and self.stream_face.isChecked()
 
+    def start_blender_stream(self):
+        """The app opens with the Blender target on. Checks and command-line previews open no port."""
+        self.stream_target.setCurrentIndex(1)
+
+    def stream_port_locked(self, locked):
+        self.stream_port.setEnabled(not locked)
+        self.stream_port_reset.setEnabled(not locked)
+        self.stream_port_lock.setIcon(QIcon(str(ROOT / f"assets/icons/{'lock' if locked else 'unlock'}.svg")))
+        action = 'Unlock' if locked else 'Lock'
+        self.stream_port_lock.setAccessibleName(action + ' Blender stream port')
+        self.stream_port_lock.setToolTip('The port is locked. Click to change it.' if locked else
+                                         'Click to lock the port against changes.')
+
     def reset_stream_port(self):
         self.stream_port.setValue(PORT)
         self.apply_stream_port()
@@ -169,7 +197,8 @@ class StreamWorkspace:
                 sender = BoneStream(port)
             except OSError as error:
                 if active is None:
-                    self._stream_port_error = f'Cannot open port {port}. Choose another port or press Enter to retry.'
+                    self._stream_port_error = (f'Cannot open port {port}. Close the other app using it, then choose None '
+                                               'and Blender again, or unlock Port and choose another.')
                 else:
                     self.stream_port.setValue(active.port)
                     self._stream_port_error = f'Cannot open port {port}. Still listening on 127.0.0.1:{active.port}.'
