@@ -198,7 +198,7 @@ class BackendWindow(QWidget):
         self.apply_button.setEnabled(failed or changed)
         self.export_button.setEnabled(not changed)
         self.export_button.setToolTip('Press Apply first.' if changed else
-                                      'Save the address and key in an encrypted file for the team PCs.')
+                                      'Save the address and key in a file for the team PCs.')
 
     def save(self, mode=settings.BACKEND, **backend):
         if self.controller.window.busy and (mode != settings.BACKEND or 'port' in backend):
@@ -224,12 +224,10 @@ class BackendWindow(QWidget):
 
     def export_file(self):
         from .server import local_addresses
-        from .share_window import ExportDialog
+        from .share_window import export_worker
         backend, name = self.controller.value['backend'], socket.gethostname()
         worker = dict(address=name, port=backend['port'], key=backend['key'], name=name)
-        dialog = ExportDialog(self, worker, local_addresses() + [name])
-        dialog.exec()
-        dialog.deleteLater()
+        export_worker(self, worker, local_addresses() + [name])
 
     def ask_autostart(self):
         answer = QMessageBox.question(self, NAME, 'Start Backend Mode when you sign in to Windows?\n\n'

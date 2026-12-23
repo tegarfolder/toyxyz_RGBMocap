@@ -419,7 +419,7 @@ class RemoteDialog(QDialog):
         self.import_button.setToolTip('Fill in the worker PC from a file that was exported on another PC.')
         self.import_button.clicked.connect(self.import_file)
         self.export_button = QPushButton('Export...')
-        self.export_button.setToolTip('Save this worker PC in an encrypted file for another team PC.')
+        self.export_button.setToolTip('Save the address and key of this worker PC in a file for another team PC.')
         self.export_button.clicked.connect(self.export_file)
         row = QHBoxLayout()
         row.addWidget(self.import_button)
@@ -488,15 +488,15 @@ class RemoteDialog(QDialog):
         self.test()
 
     def export_file(self):
-        from .share_window import ExportDialog
+        from .share_window import export_worker
         try:
             worker = self.worker()
         except ValueError as error:
             self.test_result.setText(str(error))
             return
-        dialog = ExportDialog(self, worker, [worker['address']])
-        dialog.exec()
-        dialog.deleteLater()
+        path = export_worker(self, worker, [worker['address']])
+        if path:
+            self.test_result.setText(f'Saved {path.name}.')
 
     def reset_test(self, *_):
         self._test += 1  # A late answer belongs to the previous entry.

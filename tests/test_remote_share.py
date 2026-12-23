@@ -1,4 +1,4 @@
-"""The encrypted worker file, and importing it in the Remote Mode dialog."""
+"""The worker file, and importing it in the Remote Mode dialog."""
 import json
 import os
 import sys
@@ -22,72 +22,57 @@ class File(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.password = share.new_password()
-        self.path = share.save(Path(folder.name) / 'worker', WORKER, self.password)
+        self.path = share.save(Path(folder.name) / 'worker', WORKER)
 
-    def test_published_aes_gcm_vector(self):
-        data, tag = share._aes_gcm(bytes(32), bytes(12), bytes(16), b'')
-        self.assertEqual(data.hex(), 'cea7403d4d606b6e074ec5d3baf39d18')
-        self.assertEqual(tag.hex(), 'd0d1c8a799996bf0265b98b5d48ab919')
-
-    def test_round_trip_forgives_typing(self):
+    def test_round_trip(self):
         self.assertEqual(self.path.suffix, share.SUFFIX)
-        for password in (self.password, f' {self.password.lower()} ', self.password.replace('-', '')):
-            self.assertEqual(share.unpack(share.read(self.path), password), WORKER)
-
-    def test_nothing_is_readable(self):
-        content = self.path.read_text()
-        for secret in (WORKER['address'], WORKER['key'], WORKER['name'], self.password):
-            self.assertNotIn(secret, content)
-
-    def test_wrong_password_and_changes_are_noticed(self):
-        parts = share.read(self.path)
-        for changed, password in ((parts, share.new_password()),
-                                  *((dict(parts, **{name: bytes([parts[name][0] ^ 1]) + parts[name][1:]}), self.password)
-                                    for name in parts)):
-            with self.assertRaisesRegex(ValueError, 'password is wrong'):
-                share.unpack(changed, password)
+        self.assertEqual(share.read(self.path), WORKER)
 
     def test_other_files_are_refused(self):
         value = json.loads(self.path.read_text())
         for content in (b'', b'\xff\x00', b'[]', b'{}', b'x' * (share.LIMIT + 1),
-                        json.dumps(dict(value, nonce='AA==')).encode(), json.dumps(dict(value, salt=5)).encode()):
+                        json.dumps(dict(value, key='')).encode(), json.dumps(dict(value, address='a b')).encode(),
+                        json.dumps(dict(value, address=5)).encode()):
             self.path.write_bytes(content)
             with self.assertRaisesRegex(ValueError, 'not an RGB MoCap'):
                 share.read(self.path)
-        self.path.write_text(json.dumps(dict(value, version=2)))
-        with self.assertRaisesRegex(ValueError, 'newer'):
-            share.read(self.path)
+        for version, message in ((1, 'Export a new file'), (3, 'newer')):
+            self.path.write_text(json.dumps(dict(value, version=version)))
+            with self.assertRaisesRegex(ValueError, message):
+                share.read(self.path)
 
     def test_dialog_imports_over_a_saved_key(self):
         saved = settings.normalize(dict(mode='remote', workers=[dict(WORKER, key='OLD-KEY-OLD-KEY', port=47168)]))
         with mock.patch.object(settings, 'load', return_value=saved), \
                 mock.patch.object(window.RemoteDialog, 'test') as test, \
-                mock.patch.object(QFileDialog, 'getOpenFileName', return_value=(str(self.path), '')), \
-                mock.patch.object(QInputDialog, 'getText', side_effect=[('wrong', True), (self.password, True)]) as ask:
+                mock.patch.object(QFileDialog, 'getOpenFileName', return_value=(str(self.path), '')):
             parent = QWidget()
             self.addCleanup(parent.deleteLater)
             dialog = window.RemoteDialog(parent, mock.Mock(addresses=[]))
             dialog.import_file()
-            self.assertEqual(ask.call_count, 2)
             test.assert_called_once_with()
+            with mock.patch.object(QFileDialog, 'getSaveFileName', return_value=(str(self.path), '')):
+                dialog.export_file()
+            self.assertIn(self.path.name, dialog.test_result.text())
             dialog.accept()
         self.assertEqual(settings.current_worker(dialog.result_value), WORKER)
+        self.assertEqual(share.read(self.path), WORKER)
 
     def test_cancel_changes_nothing(self):
-        with mock.patch.object(QFileDialog, 'getOpenFileName', return_value=(str(self.path), '')), \
-                mock.patch.object(QInputDialog, 'getText', return_value=('', False)), \
+        with mock.patch.object(QFileDialog, 'getOpenFileName', return_value=('', '')), \
                 mock.patch.object(QMessageBox, 'warning') as warning:
             self.assertIsNone(share_window.import_worker(None))
         warning.assert_not_called()
 
-    def test_export_dialog_saves_the_chosen_address(self):
-        dialog = share_window.ExportDialog(None, WORKER, ['192.0.2.7', '192.0.2.8'])
-        self.addCleanup(dialog.deleteLater)
-        dialog.address.setCurrentIndex(1)
-        with mock.patch.object(QFileDialog, 'getSaveFileName', return_value=(str(self.path), '')):
-            dialog.save()
-        self.assertEqual(share.unpack(share.read(self.path), dialog.password.text())['address'], '192.0.2.8')
+    def test_export_saves_the_chosen_address(self):
+        addresses = ['192.0.2.7', '192.0.2.8']
+        with mock.patch.object(QFileDialog, 'getSaveFileName', return_value=(str(self.path), '')) as ask:
+            with mock.patch.object(QInputDialog, 'getItem', return_value=('192.0.2.8', False)):
+                self.assertIsNone(share_window.export_worker(None, WORKER, addresses))
+            ask.assert_not_called()
+            with mock.patch.object(QInputDialog, 'getItem', return_value=('192.0.2.8', True)):
+                self.assertEqual(share_window.export_worker(None, WORKER, addresses), self.path)
+        self.assertEqual(share.read(self.path), dict(WORKER, address='192.0.2.8'))
 
 
 if __name__ == '__main__':

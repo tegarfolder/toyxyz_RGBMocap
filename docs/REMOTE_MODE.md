@@ -38,20 +38,20 @@ later, run `install.cmd --full`. It downloads the full installation.
 1. On the worker PC, open **File > Remote and Backend Mode**, choose **Backend
    Mode** and press **OK**. The small Backend Mode window replaces the app. If Windows
    Firewall asks, allow Python on private networks. Then press
-   **Export...**, save the file and copy the password.
+   **Export...**, choose the address that team PCs connect to and save the file.
 2. Start RGB MoCap on each team PC. With the team setup, the window for the worker
    PC opens by itself. With the full installation, open **File > Remote and Backend
-   Mode** and choose **Remote Mode**. Press **Import...**, choose the file and enter
-   the password. RGB MoCap fills in the address, port and key and tests the
-   connection. You can also enter them by hand. Press **OK**.
+   Mode** and choose **Remote Mode**. Press **Import...** and choose the file.
+   RGB MoCap fills in the address, port and key and tests the connection.
+   You can also enter them by hand. Press **OK**.
 3. Choose ExMR and work as usual. The button at the top right shows the mode.
    Click it to see the worker's queue.
 
 ### The settings file
 
-The `.rgbremote` file is encrypted with AES-256. Its password is random and is not
-stored in the file, so send the two separately, for example the file by email and the
-password by chat. Whoever has both can run processing on the worker PC.
+The `.rgbremote` file has no password and is not encrypted. Whoever has it can run
+processing on the worker PC, so share it only with your team. Files from older
+versions that need a password cannot be imported; export a new one.
 
 A team PC can also press **Export...** to pass its worker PC on. If the worker PC's
 address or key changes, export a new file and import it on each team PC. **New Key**
